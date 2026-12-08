@@ -98,24 +98,27 @@ def generate_training_dynamics_plot(csv_path: str, output_path: str) -> str:
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt  # type: ignore
 
-        fig, axes = plt.subplots(3, 1, figsize=(9, 8), sharex=True)
-        axes[0].plot(xs, data["policy_loss"], color="#1f77b4", linewidth=1.5)
-        axes[0].set_ylabel("Policy Loss (-L^CLIP)")
-        axes[0].set_title(
+        # Only the policy loss graph is plotted for now; the critic value loss
+        # and entropy panels are commented out below.
+        fig, ax = plt.subplots(1, 1, figsize=(9, 4))
+        ax.plot(xs, data["policy_loss"], color="#1f77b4", linewidth=1.5)
+        ax.set_ylabel("Policy Loss (-L^CLIP)")
+        ax.set_xlabel("Global Completed PPO Epoch")
+        ax.set_title(
             "PPO Clipped Surrogate Policy Loss vs. Global Epoch (Note: Minimized -L^CLIP)"
         )
-        axes[0].grid(True, alpha=0.3)
+        ax.grid(True, alpha=0.3)
 
-        axes[1].plot(xs, data["value_loss"], color="#d62728", linewidth=1.5)
-        axes[1].set_ylabel("Critic MSE Loss")
-        axes[1].set_title("Critic Value Loss vs. Global Epoch")
-        axes[1].grid(True, alpha=0.3)
-
-        axes[2].plot(xs, data["entropy"], color="#2ca02c", linewidth=1.5)
-        axes[2].set_ylabel("Policy Entropy (nats)")
-        axes[2].set_xlabel("Global Completed PPO Epoch")
-        axes[2].set_title("Categorical Policy Entropy vs. Global Epoch")
-        axes[2].grid(True, alpha=0.3)
+        # axes[1].plot(xs, data["value_loss"], color="#d62728", linewidth=1.5)
+        # axes[1].set_ylabel("Critic MSE Loss")
+        # axes[1].set_title("Critic Value Loss vs. Global Epoch")
+        # axes[1].grid(True, alpha=0.3)
+        #
+        # axes[2].plot(xs, data["entropy"], color="#2ca02c", linewidth=1.5)
+        # axes[2].set_ylabel("Policy Entropy (nats)")
+        # axes[2].set_xlabel("Global Completed PPO Epoch")
+        # axes[2].set_title("Categorical Policy Entropy vs. Global Epoch")
+        # axes[2].grid(True, alpha=0.3)
 
         fig.tight_layout()
         fig.savefig(output_path, dpi=150)
@@ -131,23 +134,24 @@ def generate_training_dynamics_plot(csv_path: str, output_path: str) -> str:
                 0,
                 stroke="#1f77b4",
             ),
-            _render_svg_panel(
-                xs,
-                data["value_loss"],
-                "2. Critic Value MSE Loss vs. Global Epoch",
-                210,
-                stroke="#d62728",
-            ),
-            _render_svg_panel(
-                xs,
-                data["entropy"],
-                "3. Policy Categorical Entropy (nats) vs. Global Epoch",
-                420,
-                stroke="#2ca02c",
-            ),
+            # Critic value loss and entropy panels disabled for now:
+            # _render_svg_panel(
+            # xs,
+            # data["value_loss"],
+            # "2. Critic Value MSE Loss vs. Global Epoch",
+            # 210,
+            # stroke="#d62728",
+            # ),
+            # _render_svg_panel(
+            # xs,
+            # data["entropy"],
+            # "3. Policy Categorical Entropy (nats) vs. Global Epoch",
+            # 420,
+            # stroke="#2ca02c",
+            # ),
         ]
         svg_doc = (
-            '<svg xmlns="http://www.w3.org/2000/svg" width="760" height="640" viewBox="0 0 760 640">'
+            '<svg xmlns="http://www.w3.org/2000/svg" width="760" height="200" viewBox="0 0 760 200">'
             '<rect width="100%" height="100%" fill="#ffffff"/>'
             + "".join(panels)
             + "</svg>\n"
