@@ -68,10 +68,22 @@ COPY lava_corpus/LAVA-M/uniq/coreutils-8.24-lava-safe    /research/adaptive-fuzz
 COPY lava_corpus/LAVA-M/who/coreutils-8.24-lava-safe     /research/adaptive-fuzzer/targets/lava_m/who/coreutils-8.24-lava-safe
 
 ENV gl_cv_func_fflush_stdin=yes
+# Build runs as root: coreutils' configure refuses that unless this is set. The Makefile
+# only passes it to the first ./configure; make's automatic `config.status --recheck`
+# re-runs configure without it, so it must be in the environment for the whole build.
+ENV FORCE_UNSAFE_CONFIGURE=1
 RUN for u in base64 md5sum uniq who; do \
       sed -i 's@^[[:space:]]*#error "Please port gnulib fseterr.*@  fp->_flags |= 0x0020; /* glibc _IO_ERR_SEEN */@' \
         /research/adaptive-fuzzer/targets/lava_m/$u/coreutils-8.24-lava-safe/lib/fseterr.c; \
     done
+
+# Extra build deps for the copied coreutils trees (they carry config from the host build):
+#  - gperf: file mtimes make gnulib's generated lib/iconv_open-*.h look stale, so make
+#    regenerates them with gperf.
+#  - libselinux1-dev: the host-generated config has SELinux enabled (-lselinux,
+#    selinux/context.h needed by lib/se-context.c).
+RUN apt-get update && apt-get install -y --no-install-recommends gperf libselinux1-dev \
+    && rm -rf /var/lib/apt/lists/*
 
 ENV AFL_LLVM_LAF_ALL=1
 RUN make -C adaptive-fuzzer lava_base64 lava_md5sum lava_uniq lava_who \
