@@ -1,0 +1,23 @@
+# Keep the build context small: the Dockerfile only COPYs
+# lava_corpus/LAVA-M/<t>/coreutils-8.24-lava-safe (everything else comes from git clone).
+.git
+**/.git
+**/__pycache__
+**/*.pyc
+
+zephyr-upstream
+AFLplusplus
+prompts
+*.pdf
+*.md
+
+adaptive-fuzzer
+ppo_scheduler
+dl_seed_optimizer
+
+# Not needed in the image (the cloned repo provides what campaigns use)
+lava_corpus/LAVA-1
+lava_corpus/LAVA-M/*/inputs
+lava_corpus/LAVA-M/*/backtraces
+lava_corpus/LAVA-M/*/binbackup
+lava_corpus/LAVA-M/*/fuzzer_input
