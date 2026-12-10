@@ -33,6 +33,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 from harvest_lava_bugs import harvest_campaign
+from triage_crashes import SIGNAL_NUM_TO_NAME, find_crash_dir, list_crashes
 
 
 def _find_afl_file(out_dir: str, filename: str) -> Optional[str]:
@@ -144,6 +145,35 @@ def compute_tte_first_crash(out_dir: str, start_time_epoch: Optional[int]) -> Op
     return None
 
 
+def summarize_crashes(out_dir: str) -> Dict[str, Any]:
+    """Raw unique saved crashes, per-signal counts and earliest crash time (from `time:` in file names)."""
+    cdir = find_crash_dir(out_dir)
+    rows = list_crashes(cdir) if cdir else []
+    by_sig: Dict[str, int] = {}
+    for r in rows:
+        name = SIGNAL_NUM_TO_NAME.get(r["sig"], f"SIG{r['sig']}") if r["sig"] is not None else "UNKNOWN"
+        by_sig[name] = by_sig.get(name, 0) + 1
+    times = [r["time_ms"] for r in rows if r["time_ms"] is not None]
+    return {
+        "unique_crashes": len(rows),
+        "crashes_by_signal": by_sig,
+        "first_crash_time_sec": round(min(times) / 1000.0, 3) if times else None,
+    }
+
+
+def load_crash_triage(out_dir: str, eval_dir: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Load crash_triage.json written by triage_crashes.py (embedded QEMU campaigns)."""
+    cands = []
+    if eval_dir:
+        cands.append(os.path.join(eval_dir, "crash_triage.json"))
+    cands.append(os.path.join(out_dir, "evaluation", "crash_triage.json"))
+    for c in cands:
+        if os.path.isfile(c):
+            with open(c, "r", encoding="utf-8") as f:
+                return json.load(f)
+    return None
+
+
 def summarize_ppo_actions(out_dir: str) -> Optional[Dict[str, Any]]:
     """Summarize PPO 1,280-decision operator monitoring JSONL if present."""
     for rel in (os.path.join("metrics", "ppo_action_monitoring.jsonl"), "ppo_action_monitoring.jsonl"):
@@ -201,11 +231,18 @@ def evaluate_campaign(
 
     edges_found = int(stats.get("edges_found", 0) or 0)
     total_edges = int(stats.get("total_edges", 0) or 0)
-    bitmap_cvg_pct = (
+    bitmap_cvg_pct: Optional[float] = (
         round(100.0 * edges_found / total_edges, 4)
         if total_edges > 0
         else float(stats.get("bitmap_cvg", 0.0) or 0.0)
     )
+    arch = str(manifest.get("arch") or "native")
+    emulation = str(manifest.get("emulation") or "native")
+    coverage_scope = manifest.get("coverage_scope")
+    if emulation == "qemu-user":
+        # Under QEMU there is no compile-time edge total: total_edges is just the AFL map size
+        # (65536), so a percentage would be meaningless. Report absolute edges only.
+        bitmap_cvg_pct = None
 
     total_mutated_execs = int(stats.get("total_mutated_execs", 0) or 0)
     productive_mutated_execs = int(stats.get("productive_mutated_execs", 0) or 0)
@@ -235,6 +272,20 @@ def evaluate_campaign(
         abs_out, int(start_time_epoch) if isinstance(start_time_epoch, (int, float)) else None
     )
 
+    crash_info = summarize_crashes(abs_out)
+    if crash_info["first_crash_time_sec"] is not None:
+        # `time:` in the crash file name is ms since campaign start (more exact than file mtime)
+        tte_first_crash = crash_info["first_crash_time_sec"]
+
+    eval_dir_for_triage = os.path.abspath(eval_dir) if eval_dir else None
+    triage = load_crash_triage(abs_out, eval_dir_for_triage) if emulation == "qemu-user" else None
+    first_bug_time = lava_summary.get("tte_first_bug_sec") if lava_summary else None
+    if triage is not None:
+        ms = triage.get("first_reproduced_time_ms")
+        if ms is None and triage.get("method") == "signal_only":
+            ms = triage.get("first_crash_time_ms")
+        first_bug_time = round(ms / 1000.0, 3) if ms is not None else first_bug_time
+
     summary: Dict[str, Any] = {
         "out_dir": abs_out,
         "campaign_name": os.path.basename(abs_out),
@@ -242,6 +293,9 @@ def evaluate_campaign(
         "mode": mode,
         "reward_mode": manifest.get("reward_mode"),
         "sanitizer": manifest.get("sanitizer"),
+        "arch": arch,
+        "emulation": emulation,
+        "coverage_scope": coverage_scope,
         "state_schema_version": manifest.get("state_schema_version"),
         "max_size_bytes": manifest.get("max_size_bytes"),
         "dev_allow_host_bypasses": manifest.get("dev_allow_host_bypasses"),
@@ -257,6 +311,12 @@ def evaluate_campaign(
         "bitmap_coverage_pct": bitmap_cvg_pct,
         "corpus_count": int(stats.get("corpus_count", 0) or 0),
         "saved_crashes": int(stats.get("saved_crashes", 0) or 0),
+        "unique_crashes": crash_info["unique_crashes"],
+        "crashes_by_signal": crash_info["crashes_by_signal"],
+        "distinct_bugs": triage.get("distinct_bugs") if triage else None,
+        "triage_method": triage.get("method") if triage else None,
+        "crashes_reproduced": triage.get("reproduced") if triage else None,
+        "crashes_unreproduced": triage.get("unreproduced") if triage else None,
         "saved_hangs": int(stats.get("saved_hangs", 0) or 0),
         "tte_first_crash_sec": tte_first_crash,
         "unique_validated_bugs": (
@@ -265,7 +325,7 @@ def evaluate_campaign(
         "unique_non_crashing_bugs": (
             lava_summary["unique_non_crashing_bugs_count"] if lava_summary else None
         ),
-        "tte_first_bug_sec": lava_summary.get("tte_first_bug_sec") if lava_summary else None,
+        "tte_first_bug_sec": first_bug_time,
         "plot_data_sparse": plot_res["plot_data_sparse"],
         "plot_points": len(plot_res["rows"]),
         "ppo_action_monitoring": summarize_ppo_actions(abs_out),
@@ -327,6 +387,8 @@ def aggregate_summaries(inputs: List[str], out_dir: str) -> str:
         "target",
         "mode",
         "reward_mode",
+        "arch",
+        "coverage_scope",
         "run_time_sec",
         "edges_found",
         "total_edges",
@@ -337,6 +399,8 @@ def aggregate_summaries(inputs: List[str], out_dir: str) -> str:
         "productive_mutated_execs",
         "productive_execution_ratio",
         "saved_crashes",
+        "unique_crashes",
+        "distinct_bugs",
         "unique_validated_bugs",
         "tte_first_crash_sec",
         "tte_first_bug_sec",
@@ -370,11 +434,17 @@ def main() -> None:
             validated_bugs_path=args.validated_bugs,
             replay_lava=not args.no_replay_lava,
         )
+        cov = (
+            f"{s['edges_found']}/{s['total_edges']} ({s['bitmap_coverage_pct']:.2f}%)"
+            if s["bitmap_coverage_pct"] is not None
+            else f"{s['edges_found']} edges ({s['arch']}, {s['coverage_scope']})"
+        )
+        bugs = s["unique_validated_bugs"] if s["unique_validated_bugs"] is not None else s["distinct_bugs"]
         print(
-            f"[eval] {s['campaign_name']} mode={s['mode']} edges={s['edges_found']}/{s['total_edges']} "
-            f"({s['bitmap_coverage_pct']:.2f}%) exec/s={s['execs_per_sec']:.1f} "
+            f"[eval] {s['campaign_name']} mode={s['mode']} arch={s['arch']} edges={cov} "
+            f"exec/s={s['execs_per_sec']:.1f} "
             f"mutated={s['total_mutated_execs']} prod={s['productive_mutated_execs']} "
-            f"crashes={s['saved_crashes']} bugs={s['unique_validated_bugs']} -> {s['summary_json_path']}"
+            f"crashes={s['saved_crashes']} bugs={bugs} -> {s['summary_json_path']}"
         )
 
     if args.aggregate:

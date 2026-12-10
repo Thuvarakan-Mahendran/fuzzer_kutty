@@ -27,6 +27,10 @@
 #   --python PATH                      Python interpreter (default: python3)
 #   --dev-allow-host-bypasses          Opt-in bypass for core_pattern/cpufreq/affinity (logged in manifest)
 #   --no-eval                          Skip post-campaign evaluate_campaign.py
+#   --arch ARCH                        native|arm|riscv (default: native). arm/riscv run the static
+#                                      cross binary under AFL++ QEMU mode (-Q) and are only valid for
+#                                      modbus/uart. Coverage scope is all code (incl. libc).
+#   --no-triage                        Skip post-campaign GDB crash triage (arm/riscv only)
 # =============================================================================
 
 set -euo pipefail
@@ -45,6 +49,8 @@ MAX_SIZE_OVERRIDE=""
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 DEV_ALLOW_HOST_BYPASSES="${DEV_ALLOW_HOST_BYPASSES:-0}"
 RUN_EVAL=1
+ARCH="native"
+RUN_TRIAGE=1
 
 POSITIONAL=()
 while [[ $# -gt 0 ]]; do
@@ -89,8 +95,16 @@ while [[ $# -gt 0 ]]; do
             RUN_EVAL=0
             shift
             ;;
+        --arch)
+            ARCH="${2:?Missing value for --arch}"
+            shift 2
+            ;;
+        --no-triage)
+            RUN_TRIAGE=0
+            shift
+            ;;
         -h|--help)
-            sed -n '2,31p' "$0"
+            sed -n '2,35p' "$0"
             exit 0
             ;;
         --*)
@@ -130,9 +144,32 @@ case "$SANITIZER" in
         ;;
 esac
 
+case "$ARCH" in
+    native|arm|riscv) ;;
+    *)
+        echo "[ERROR] Invalid --arch '$ARCH' (expected: native, arm, riscv)" >&2
+        exit 2
+        ;;
+esac
+if [[ "$ARCH" != "native" ]]; then
+    case "$TARGET" in
+        modbus|uart) ;;
+        *)
+            echo "[ERROR] --arch $ARCH is only supported for modbus/uart (got target '$TARGET')" >&2
+            exit 2
+            ;;
+    esac
+    # Cross binaries are plain (uninstrumented, unsanitized) static ELFs; QEMU adds coverage.
+    SANITIZER="none"
+fi
+
 RUN_ID="$(date +%Y%m%d_%H%M%S)_$$"
 if [[ -z "$OUT_DIR" ]]; then
-    OUT_DIR="${PROJECT_DIR}/fuzzing_out/campaign_${TARGET}_${MODE}_${RUN_ID}"
+    if [[ "$ARCH" == "native" ]]; then
+        OUT_DIR="${PROJECT_DIR}/fuzzing_out/campaign_${TARGET}_${MODE}_${RUN_ID}"
+    else
+        OUT_DIR="${PROJECT_DIR}/fuzzing_out/campaign_${TARGET}_${ARCH}_${MODE}_${RUN_ID}"
+    fi
 fi
 CKPT_DIR="${OUT_DIR}/checkpoints"
 METRICS_DIR="${OUT_DIR}/metrics"
@@ -198,6 +235,29 @@ case "$TARGET" in
 esac
 
 MAX_SIZE_BYTES="${MAX_SIZE_OVERRIDE:-$DEFAULT_MAX_SIZE}"
+
+# Cross-architecture (QEMU user-mode emulation via AFL++ -Q)
+QEMU_FLAG=""
+QEMU_DIR=""
+EMULATION="native"
+COVERAGE_SCOPE="instrumented_edges"
+if [[ "$ARCH" != "native" ]]; then
+    BINARY="${PROJECT_DIR}/build/${ARCH}/fuzzer_${TARGET}_${ARCH}"
+    QEMU_DIR="${PROJECT_DIR}/build/qemu_${ARCH}_bin"
+    QEMU_FLAG="-Q"
+    EMULATION="qemu-user"
+    # QEMU counts every edge executed in the binary (incl. statically linked libc);
+    # total_edges in fuzzer_stats is only the 65536-slot map size, not a code total.
+    COVERAGE_SCOPE="all_code_incl_libc"
+    if [[ ! -x "${QEMU_DIR}/afl-qemu-trace" ]]; then
+        echo "[ERROR] QEMU tracer missing: ${QEMU_DIR}/afl-qemu-trace" >&2
+        exit 1
+    fi
+    if ! "${QEMU_DIR}/afl-qemu-trace" -version >/dev/null 2>&1; then
+        echo "[ERROR] ${QEMU_DIR}/afl-qemu-trace does not start (missing libglib2.0-0?). Try: ldd ${QEMU_DIR}/afl-qemu-trace" >&2
+        exit 1
+    fi
+fi
 
 # Auto-default REWARD_MODE when not explicitly provided on CLI:
 # LAVA-M adaptive/random runs default to 'generalized_fault' so non-crashing
@@ -281,7 +341,7 @@ if [[ "$MODE" != "stock_afl" && ! -f "$MUTATOR_SO" ]]; then
 fi
 
 echo "============================================================================="
-echo " Campaign: ${TARGET^^} | Mode: ${MODE} | Reward: ${REWARD_MODE} | Sanitizer: ${SANITIZER}"
+echo " Campaign: ${TARGET^^} | Arch: ${ARCH} | Mode: ${MODE} | Reward: ${REWARD_MODE} | Sanitizer: ${SANITIZER}"
 echo "============================================================================="
 echo " AFL++ Binary    : $AFL_FUZZ_BIN"
 echo " Target Binary   : $BINARY"
@@ -322,6 +382,10 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # Export mutator & sanitizer configuration
+if [[ -n "$QEMU_DIR" ]]; then
+    # afl-fuzz -Q looks for afl-qemu-trace in AFL_PATH: one directory per guest architecture.
+    export AFL_PATH="$QEMU_DIR"
+fi
 export MUTATOR_MAX_SIZE_BYTES="$MAX_SIZE_BYTES"
 export FUZZ_TARGET_NAME="$TARGET"
 export FUZZ_REWARD_MODE="$REWARD_MODE"
@@ -415,11 +479,12 @@ fi
 "$PYTHON_BIN" - <<'PY' \
     "${OUT_DIR}/manifest.json" "$RUN_ID" "$TARGET" "$MODE" "$REWARD_MODE" "$SANITIZER" \
     "$DURATION" "$AFL_FUZZ_BIN" "$BINARY" "$CORPUS" "$MAX_SIZE_BYTES" \
-    "$DEV_ALLOW_HOST_BYPASSES" "$HOST_CHECK_JSON" "$VALIDATED_BUGS_PATH"
+    "$DEV_ALLOW_HOST_BYPASSES" "$HOST_CHECK_JSON" "$VALIDATED_BUGS_PATH" \
+    "$ARCH" "$EMULATION" "$COVERAGE_SCOPE"
 import json, sys, time
 (
     path, run_id, target, mode, rmode, san, dur, afl_bin, tgt_bin, corpus,
-    max_sz, dev_bypass, host_json, val_bugs
+    max_sz, dev_bypass, host_json, val_bugs, arch, emulation, cov_scope
 ) = sys.argv[1:]
 manifest = {
     "run_id": run_id,
@@ -428,6 +493,9 @@ manifest = {
     "mode": mode,
     "reward_mode": rmode,
     "sanitizer": san,
+    "arch": arch,
+    "emulation": emulation,
+    "coverage_scope": cov_scope,
     "duration_sec": int(dur),
     "state_schema_version": 3,
     "action_dim": 18,
@@ -445,14 +513,23 @@ with open(path, "w", encoding="utf-8") as f:
 PY
 
 echo "[4/4] Launching AFL++ campaign..."
-echo "Command: $AFL_FUZZ_BIN -i '$CORPUS' -o '$OUT_DIR' -G '$MAX_SIZE_BYTES' -V '$DURATION' -- '$BINARY' $EXTRA_ARGS"
+echo "Command: $AFL_FUZZ_BIN $QEMU_FLAG -i '$CORPUS' -o '$OUT_DIR' -G '$MAX_SIZE_BYTES' -V '$DURATION' -- '$BINARY' $EXTRA_ARGS"
 echo "-----------------------------------------------------------------------------"
 
 set +e
 # shellcheck disable=SC2086
-"$AFL_FUZZ_BIN" -i "$CORPUS" -o "$OUT_DIR" -G "$MAX_SIZE_BYTES" -V "$DURATION" -- "$BINARY" $EXTRA_ARGS
+# shellcheck disable=SC2086
+"$AFL_FUZZ_BIN" $QEMU_FLAG -i "$CORPUS" -o "$OUT_DIR" -G "$MAX_SIZE_BYTES" -V "$DURATION" -- "$BINARY" $EXTRA_ARGS
 AFL_EXIT_CODE=$?
 set -e
+
+if [[ "$ARCH" != "native" && "$RUN_TRIAGE" == "1" ]]; then
+    echo "[TRIAGE] Replaying saved crashes under qemu-user + GDB..."
+    "$PYTHON_BIN" "${SCRIPT_DIR}/triage_crashes.py" \
+        --out-dir "$OUT_DIR" \
+        --binary "$BINARY" \
+        --arch "$ARCH" || echo "[WARN] triage_crashes.py reported an error." >&2
+fi
 
 if [[ "$RUN_EVAL" == "1" ]]; then
     echo "[EVAL] Running post-campaign evaluation..."

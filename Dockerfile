@@ -89,6 +89,21 @@ ENV AFL_LLVM_LAF_ALL=1
 RUN make -C adaptive-fuzzer lava_base64 lava_md5sum lava_uniq lava_who \
  && test -x adaptive-fuzzer/build/native/fuzzer_who
 
+# Embedded targets (modbus/uart) under QEMU emulation (ARM / RISC-V). Kept as a late
+# layer so the expensive layers above stay cached.
+#  - libglib2.0-0: runtime dependency of the prebuilt afl-qemu-trace emulators
+#    (build/qemu_{arm,riscv}_bin/afl-qemu-trace); they do not start without it.
+#  - qemu-user + gdb-multiarch: crash triage (scripts/triage_crashes.py) replays each
+#    saved crash under qemu-user with a GDB stub to find where it faults.
+#  - binutils (readelf/nm) normally comes with build-essential; listed for clarity.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libglib2.0-0 qemu-user gdb-multiarch binutils \
+    && rm -rf /var/lib/apt/lists/* \
+    && ( ldd adaptive-fuzzer/build/qemu_arm_bin/afl-qemu-trace adaptive-fuzzer/build/qemu_riscv_bin/afl-qemu-trace \
+         | grep "not found" && exit 1 || true ) \
+    && qemu-arm --version | head -1 && qemu-riscv64 --version | head -1 \
+    && gdb-multiarch --version | head -1
+
 # Output locations (bind-mount these from the host, see docker_run.sh)
 RUN mkdir -p /research/adaptive-fuzzer/fuzzing_out /research/adaptive-fuzzer/logs
 
