@@ -44,6 +44,14 @@ void agg_init(aggregator_t *agg)
     agg->reward_mode = (uint8_t)AGG_REWARD_CRASH_ONLY;
 }
 
+void agg_set_shaping(aggregator_t *agg, agg_shaping_t shaping)
+{
+    if (!agg)
+        return;
+    agg->shaping = (shaping == AGG_SHAPING_DENSE) ? (uint8_t)AGG_SHAPING_DENSE
+                                                  : (uint8_t)AGG_SHAPING_NONE;
+}
+
 void agg_set_reward_mode(aggregator_t *agg, agg_reward_mode_t mode)
 {
     if (!agg)
@@ -74,6 +82,7 @@ float agg_compute_reward(aggregator_t *agg, const afl_snapshot_t *snap)
         return 0.0f;
 
     uint32_t delta_cov = 0;
+    uint32_t local_new = 0;
 
     /* Evaluate crash, new-bug, entry change, and fuzzed seed ID BEFORE baseline update */
     uint8_t crash_occurred = (snap && snap->saved_crashes > agg->prev_crashes) ? 1u : 0u;
@@ -98,12 +107,32 @@ float agg_compute_reward(aggregator_t *agg, const afl_snapshot_t *snap)
                 continue;
 
             uint64_t novel = cur_word & (~global64[i]);
+
+            if (agg->shaping == (uint8_t)AGG_SHAPING_DENSE) {
+                /* Seed-local novelty, per edge (byte), excluding globally new edges */
+                const uint8_t *cb = (const uint8_t *)&cur64[i];
+                const uint8_t *gb = (const uint8_t *)&global64[i];
+                uint8_t *sb = &agg->seed_seen[i * 8];
+                for (int b = 0; b < 8; b++) {
+                    if (cb[b] && !sb[b]) {
+                        sb[b] = 1;
+                        if (gb[b])
+                            local_new++;
+                    }
+                }
+            }
+
             if (novel) {
                 delta_cov += (uint32_t)__builtin_popcountll(novel);
                 global64[i] |= novel;
             }
         }
     }
+
+    /* AFL++ queued the input but it reached no new edge: new hit-count bucket */
+    uint8_t hitcount_novel = (snap && agg->total_execs > 0 &&
+                              snap->queued_items > agg->prev_queued &&
+                              delta_cov == 0) ? 1u : 0u;
 
     agg->total_execs++;
     agg->global_edges_count += (uint64_t)delta_cov;
@@ -126,6 +155,9 @@ float agg_compute_reward(aggregator_t *agg, const afl_snapshot_t *snap)
     if (entry_changed) {
         agg->seed_execs       = 0;
         agg->seed_novel_execs = 0;
+        /* The next executions mutate a different parent: restart local novelty */
+        if (agg->shaping == (uint8_t)AGG_SHAPING_DENSE)
+            memset(agg->seed_seen, 0, sizeof(agg->seed_seen));
     }
 
 #if REWARD_USE_TIME_DECAY
@@ -146,6 +178,20 @@ float agg_compute_reward(aggregator_t *agg, const afl_snapshot_t *snap)
                    + LAMBDA_CRASH   * i_fault
                    + LAMBDA_NOVELTY * i_novel;
 
+    float shaped = 0.0f;
+    if (agg->shaping == (uint8_t)AGG_SHAPING_DENSE) {
+        uint32_t capped = (local_new < SHAPING_LOCAL_CAP) ? local_new : SHAPING_LOCAL_CAP;
+        shaped = SHAPING_W_HITCOUNT * (float)hitcount_novel
+                 + SHAPING_W_LOCAL * (float)capped / (float)SHAPING_LOCAL_CAP;
+        reward += shaped;
+    }
+    agg->last_local_new      = local_new;
+    agg->last_hitcount_novel = hitcount_novel;
+    if (shaped > 0.0f)
+        agg->shaped_reward_execs++;
+    if (reward != 0.0f)
+        agg->nonzero_reward_execs++;
+
     if (snap && snap->trace_bits) {
         size_t copy_bytes = (snap->bitmap_size < AFL_BITMAP_BYTES)
                             ? snap->bitmap_size : AFL_BITMAP_BYTES;
@@ -155,6 +201,7 @@ float agg_compute_reward(aggregator_t *agg, const afl_snapshot_t *snap)
         agg->prev_crashes = snap->saved_crashes;
         agg->prev_hangs   = snap->saved_hangs;
         agg->prev_entry   = snap->current_entry;
+        agg->prev_queued  = snap->queued_items;
     }
 
     return reward;

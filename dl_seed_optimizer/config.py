@@ -12,6 +12,7 @@ Parameter sources:
 from __future__ import annotations
 
 import dataclasses
+import os
 from typing import Optional
 
 
@@ -152,7 +153,7 @@ class DLConfig:
     Separate from PPO daemon's /tmp/afl_ai_bridge.sock to ensure
     independent lifecycle and latency isolation."""
 
-    TRACE_DIR: str = "/dev/shm/afl_dl_traces"
+    TRACE_DIR: str = os.environ.get("AFL_DL_TRACE_DIR") or "/dev/shm/afl_dl_traces"
     """Directory for trace files written by the C mutator and read by
     the DL daemon. Uses tmpfs (/dev/shm) for memory-speed I/O."""
 

@@ -12,6 +12,12 @@
 #include <unistd.h>
 #include <errno.h>
 
+const char *trace_dir_path(void)
+{
+    const char *env = getenv("AFL_DL_TRACE_DIR");
+    return (env && env[0]) ? env : TRACE_DIR_DEFAULT;
+}
+
 int trace_collector_init(void)
 {
     struct stat st;
@@ -21,7 +27,7 @@ int trace_collector_init(void)
     }
 
     if (mkdir(TRACE_DIR, 0777) < 0 && errno != EEXIST) {
-        perror("[trace_collector] mkdir failed for " TRACE_DIR);
+        fprintf(stderr, "[trace_collector] mkdir failed for %s: %s\n", TRACE_DIR, strerror(errno));
         return 0;
     }
     return 1;

@@ -4,7 +4,7 @@
 #
 # Supports:
 #   - Modes:    adaptive (default), random (18-op uniform baseline), stock_afl
-#   - Targets:  base64, md5sum, uniq, who, modbus, uart
+#   - Targets:  base64, md5sum, uniq, who, modbus, uart, cmux
 #   - ENV-2:    Schema v3 (198-D state, 18 operators)
 #   - ENV-3:    MAP_SHARED LAVA bug SHM, crash_only vs generalized_fault rewards
 #   - ENV-4:    Local instrumented AFLplusplus + manifest.json + evaluate_campaign.py
@@ -16,7 +16,7 @@
 #   ./scripts/run_campaign.sh [options] [<target> [duration_sec] [out_dir]]
 #
 # Options:
-#   --target TARGET                    base64|md5sum|uniq|who|modbus|uart
+#   --target TARGET                    base64|md5sum|uniq|who|modbus|uart|cmux
 #   --duration SECONDS                 Campaign timeout for afl-fuzz -V (default: 43200)
 #   --out-dir PATH                     Campaign output directory
 #   --mode MODE                        adaptive|random|stock_afl (default: adaptive)
@@ -29,8 +29,18 @@
 #   --no-eval                          Skip post-campaign evaluate_campaign.py
 #   --arch ARCH                        native|arm|riscv (default: native). arm/riscv run the static
 #                                      cross binary under AFL++ QEMU mode (-Q) and are only valid for
-#                                      modbus/uart. Coverage scope is all code (incl. libc).
+#                                      modbus/uart/cmux. Coverage scope is all code (incl. libc).
 #   --no-triage                        Skip post-campaign GDB crash triage (arm/riscv only)
+#   --exec-budget N                    Stop after ~N target executions (afl-fuzz -E); --duration
+#                                      remains a safety cap
+#   --corpus DIR                       Override the target's default seed corpus
+#   --reward-shaping none|dense        Dense partial-progress reward (meta-learning extension;
+#                                      default none = base-paper reward)
+#
+# Environment:
+#   PPO_LOAD_CHECKPOINT                Checkpoint for the PPO daemon (--load-checkpoint)
+#   PPO_EXTRA_DAEMON_ARGS              Extra ppo_daemon.py arguments (space-separated), e.g.
+#                                      "--mask-coverage --reset-normalizer --fresh-optimizer"
 # =============================================================================
 
 set -euo pipefail
@@ -51,6 +61,9 @@ DEV_ALLOW_HOST_BYPASSES="${DEV_ALLOW_HOST_BYPASSES:-0}"
 RUN_EVAL=1
 ARCH="native"
 RUN_TRIAGE=1
+EXEC_BUDGET=""
+REWARD_SHAPING="none"
+CORPUS_OVERRIDE=""
 
 POSITIONAL=()
 while [[ $# -gt 0 ]]; do
@@ -103,6 +116,18 @@ while [[ $# -gt 0 ]]; do
             RUN_TRIAGE=0
             shift
             ;;
+        --exec-budget)
+            EXEC_BUDGET="${2:?Missing value for --exec-budget}"
+            shift 2
+            ;;
+        --reward-shaping)
+            REWARD_SHAPING="${2:?Missing value for --reward-shaping}"
+            shift 2
+            ;;
+        --corpus)
+            CORPUS_OVERRIDE="${2:?Missing value for --corpus}"
+            shift 2
+            ;;
         -h|--help)
             sed -n '2,35p' "$0"
             exit 0
@@ -136,6 +161,18 @@ case "$MODE" in
         ;;
 esac
 
+case "$REWARD_SHAPING" in
+    none|dense) ;;
+    *)
+        echo "[ERROR] Invalid --reward-shaping '$REWARD_SHAPING' (expected: none, dense)" >&2
+        exit 2
+        ;;
+esac
+if [[ -n "$EXEC_BUDGET" && ! "$EXEC_BUDGET" =~ ^[0-9]+$ ]]; then
+    echo "[ERROR] --exec-budget must be a positive integer (got '$EXEC_BUDGET')" >&2
+    exit 2
+fi
+
 case "$SANITIZER" in
     asan|none) ;;
     *)
@@ -153,9 +190,9 @@ case "$ARCH" in
 esac
 if [[ "$ARCH" != "native" ]]; then
     case "$TARGET" in
-        modbus|uart) ;;
+        modbus|uart|cmux) ;;
         *)
-            echo "[ERROR] --arch $ARCH is only supported for modbus/uart (got target '$TARGET')" >&2
+            echo "[ERROR] --arch $ARCH is only supported for modbus/uart/cmux (got target '$TARGET')" >&2
             exit 2
             ;;
     esac
@@ -177,6 +214,8 @@ METRICS_DIR="${OUT_DIR}/metrics"
 AI_SOCK="/tmp/afl_ai_bridge_${RUN_ID}.sock"
 DL_SOCK="/tmp/afl_dl_bridge_${RUN_ID}.sock"
 LAVA_SHM_FILE="/dev/shm/lava_bug_${TARGET}_${RUN_ID}.shm"
+# Per-campaign DL trace directory: parallel campaigns must not share or wipe it.
+export AFL_DL_TRACE_DIR="/dev/shm/afl_dl_traces_${RUN_ID}"
 
 IS_LAVA=0
 case "$TARGET" in
@@ -228,13 +267,31 @@ case "$TARGET" in
         EXTRA_ARGS="@@"
         DEFAULT_MAX_SIZE=640
         ;;
+    cmux)
+        # Zephyr v3.7.0 modem CMUX (held-out generalisation target, see targets/cmux/)
+        if [[ "$SANITIZER" == "none" ]]; then
+            BINARY="${PROJECT_DIR}/build/native/fuzzer_cmux_native_noasan"
+        else
+            BINARY="${PROJECT_DIR}/build/native/fuzzer_cmux_native"
+        fi
+        CORPUS="${PROJECT_DIR}/corpus/cmux_seeds"
+        EXTRA_ARGS="@@"
+        DEFAULT_MAX_SIZE=1026   # 2 header bytes + 1024-byte modem stream
+        ;;
     *)
-        echo "[ERROR] Unknown target '$TARGET' (supported: base64, md5sum, uniq, who, modbus, uart)" >&2
+        echo "[ERROR] Unknown target '$TARGET' (supported: base64, md5sum, uniq, who, modbus, uart, cmux)" >&2
         exit 1
         ;;
 esac
 
 MAX_SIZE_BYTES="${MAX_SIZE_OVERRIDE:-$DEFAULT_MAX_SIZE}"
+if [[ -n "$CORPUS_OVERRIDE" ]]; then
+    if [[ ! -d "$CORPUS_OVERRIDE" ]]; then
+        echo "[ERROR] --corpus directory not found: $CORPUS_OVERRIDE" >&2
+        exit 2
+    fi
+    CORPUS="$(cd "$CORPUS_OVERRIDE" && pwd)"
+fi
 
 # Cross-architecture (QEMU user-mode emulation via AFL++ -Q)
 QEMU_FLAG=""
@@ -356,8 +413,8 @@ mkdir -p "$OUT_DIR" "$CKPT_DIR" "$METRICS_DIR" "${PROJECT_DIR}/logs"
 
 # Clean stale IPC sockets & trace / SHM remnants before startup
 rm -f "$AI_SOCK" "$DL_SOCK" "$LAVA_SHM_FILE"
-rm -rf /dev/shm/afl_dl_traces/*
-mkdir -p /dev/shm/afl_dl_traces
+rm -rf "$AFL_DL_TRACE_DIR"
+mkdir -p "$AFL_DL_TRACE_DIR"
 
 PPO_PID=""
 DL_PID=""
@@ -376,7 +433,7 @@ cleanup() {
         echo "  [OK] DL daemon stopped."
     fi
     rm -f "$AI_SOCK" "$DL_SOCK" "$LAVA_SHM_FILE"
-    rm -rf /dev/shm/afl_dl_traces/*
+    rm -rf "$AFL_DL_TRACE_DIR"
     echo "[SHUTDOWN] Clean exit."
 }
 trap cleanup EXIT INT TERM
@@ -389,6 +446,7 @@ fi
 export MUTATOR_MAX_SIZE_BYTES="$MAX_SIZE_BYTES"
 export FUZZ_TARGET_NAME="$TARGET"
 export FUZZ_REWARD_MODE="$REWARD_MODE"
+export FUZZ_REWARD_SHAPING="$REWARD_SHAPING"
 export ASAN_OPTIONS="abort_on_error=1:symbolize=0:detect_leaks=0"
 if [[ ! -t 1 ]]; then
     export AFL_NO_UI=1
@@ -420,11 +478,20 @@ if [[ "$MODE" == "adaptive" ]]; then
 
     export AI_BRIDGE_SOCK="$AI_SOCK"
     export DL_BRIDGE_SOCK="$DL_SOCK"
+    # The PPO/DL networks are tiny: one CPU thread per daemon is fastest. PyTorch's
+    # default (one thread per core) collapses when several campaigns run in
+    # parallel (a 0.25 s PPO update took 715 s with 4 parallel campaigns).
+    export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+    export MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
     unset MUTATOR_DISABLE_IPC || true
 
     PPO_EXTRA_ARGS=()
     if [[ -n "${PPO_LOAD_CHECKPOINT:-}" ]]; then
         PPO_EXTRA_ARGS+=(--load-checkpoint "$PPO_LOAD_CHECKPOINT")
+    fi
+    if [[ -n "${PPO_EXTRA_DAEMON_ARGS:-}" ]]; then
+        # shellcheck disable=SC2206
+        PPO_EXTRA_ARGS+=(${PPO_EXTRA_DAEMON_ARGS})
     fi
 
     echo "[1/4] Starting PPO Mutation Scheduler daemon..."
@@ -480,11 +547,13 @@ fi
     "${OUT_DIR}/manifest.json" "$RUN_ID" "$TARGET" "$MODE" "$REWARD_MODE" "$SANITIZER" \
     "$DURATION" "$AFL_FUZZ_BIN" "$BINARY" "$CORPUS" "$MAX_SIZE_BYTES" \
     "$DEV_ALLOW_HOST_BYPASSES" "$HOST_CHECK_JSON" "$VALIDATED_BUGS_PATH" \
-    "$ARCH" "$EMULATION" "$COVERAGE_SCOPE"
+    "$ARCH" "$EMULATION" "$COVERAGE_SCOPE" "$REWARD_SHAPING" "${EXEC_BUDGET:-0}" \
+    "${PPO_LOAD_CHECKPOINT:-}" "${PPO_EXTRA_DAEMON_ARGS:-}"
 import json, sys, time
 (
     path, run_id, target, mode, rmode, san, dur, afl_bin, tgt_bin, corpus,
-    max_sz, dev_bypass, host_json, val_bugs, arch, emulation, cov_scope
+    max_sz, dev_bypass, host_json, val_bugs, arch, emulation, cov_scope,
+    shaping, exec_budget, ppo_ckpt, ppo_extra
 ) = sys.argv[1:]
 manifest = {
     "run_id": run_id,
@@ -496,6 +565,10 @@ manifest = {
     "arch": arch,
     "emulation": emulation,
     "coverage_scope": cov_scope,
+    "reward_shaping": shaping,
+    "exec_budget": int(exec_budget) or None,
+    "ppo_load_checkpoint": ppo_ckpt or None,
+    "ppo_extra_daemon_args": ppo_extra or None,
     "duration_sec": int(dur),
     "state_schema_version": 3,
     "action_dim": 18,
@@ -513,13 +586,17 @@ with open(path, "w", encoding="utf-8") as f:
 PY
 
 echo "[4/4] Launching AFL++ campaign..."
-echo "Command: $AFL_FUZZ_BIN $QEMU_FLAG -i '$CORPUS' -o '$OUT_DIR' -G '$MAX_SIZE_BYTES' -V '$DURATION' -- '$BINARY' $EXTRA_ARGS"
+BUDGET_FLAG=""
+if [[ -n "$EXEC_BUDGET" ]]; then
+    BUDGET_FLAG="-E $EXEC_BUDGET"
+fi
+echo "Command: $AFL_FUZZ_BIN $QEMU_FLAG -i '$CORPUS' -o '$OUT_DIR' -G '$MAX_SIZE_BYTES' -V '$DURATION' $BUDGET_FLAG -- '$BINARY' $EXTRA_ARGS"
 echo "-----------------------------------------------------------------------------"
 
 set +e
 # shellcheck disable=SC2086
 # shellcheck disable=SC2086
-"$AFL_FUZZ_BIN" $QEMU_FLAG -i "$CORPUS" -o "$OUT_DIR" -G "$MAX_SIZE_BYTES" -V "$DURATION" -- "$BINARY" $EXTRA_ARGS
+"$AFL_FUZZ_BIN" $QEMU_FLAG -i "$CORPUS" -o "$OUT_DIR" -G "$MAX_SIZE_BYTES" -V "$DURATION" $BUDGET_FLAG -- "$BINARY" $EXTRA_ARGS
 AFL_EXIT_CODE=$?
 set -e
 

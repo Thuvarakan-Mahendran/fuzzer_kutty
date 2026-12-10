@@ -361,6 +361,8 @@ class StatePreprocessor:
         if should_record:
             self._staging_normalizer.update(continuous)
         out[self.CONTINUOUS_SLICE] = self._normalizer.normalize(continuous)
+        if getattr(self._config, "MASK_COVERAGE", False):
+            out[0:128] = 0.0
         return out
 
     def process(

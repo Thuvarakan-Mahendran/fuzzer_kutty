@@ -821,6 +821,56 @@ static int test_dl_energy_fuzz_count(void)
 
 /* ---- Main ------------------------------------------------------------- */
 
+/* ---- Dense reward shaping (meta-learning extension) -------------------- */
+
+static int test_dense_reward_shaping(void)
+{
+    const char *name = "test_dense_reward_shaping";
+    static aggregator_t agg, plain;
+    static uint8_t bm[AFL_BITMAP_BYTES];
+    agg_init(&agg);
+    agg_set_shaping(&agg, AGG_SHAPING_DENSE);
+    agg_init(&plain);
+
+    afl_snapshot_t snap = { .trace_bits = bm, .bitmap_size = AFL_BITMAP_BYTES,
+                            .current_entry = 0, .queued_items = 1 };
+
+    /* 1: two globally new edges -> base reward only (2 bits + novelty 1) */
+    memset(bm, 0, sizeof(bm)); bm[10] = 1; bm[20] = 1;
+    float r1 = agg_compute_reward(&agg, &snap);
+    (void)agg_compute_reward(&plain, &snap);
+    if (!floats_close(r1, 3.0f, 1e-5f)) FAIL(name, "globally new edges must not get local bonus");
+
+    /* 2: same seed, already-seen edge -> 0 */
+    memset(bm, 0, sizeof(bm)); bm[10] = 1;
+    float r2 = agg_compute_reward(&agg, &snap);
+    (void)agg_compute_reward(&plain, &snap);
+    if (!floats_close(r2, 0.0f, 1e-6f)) FAIL(name, "repeat edge on same seed must give 0");
+
+    /* 3: parent seed changes (entry 0 -> 1); this execution still belongs to seed 0 */
+    snap.current_entry = 1;
+    float r3 = agg_compute_reward(&agg, &snap);
+    (void)agg_compute_reward(&plain, &snap);
+    if (!floats_close(r3, 0.0f, 1e-6f)) FAIL(name, "seed change step must give 0");
+
+    /* 4: new seed reaches two known edges -> local bonus 0.5 * 2/4 */
+    memset(bm, 0, sizeof(bm)); bm[10] = 1; bm[20] = 1;
+    float r4 = agg_compute_reward(&agg, &snap);
+    float p4 = agg_compute_reward(&plain, &snap);
+    if (!floats_close(r4, 0.25f, 1e-5f)) FAIL(name, "seed-local novelty bonus wrong");
+    if (!floats_close(p4, 0.0f, 1e-6f)) FAIL(name, "shaping must be off by default");
+
+    /* 5: AFL++ queued the input without a new edge -> hit-count bonus */
+    memset(bm, 0, sizeof(bm)); bm[10] = 1;
+    snap.queued_items = 2;
+    float r5 = agg_compute_reward(&agg, &snap);
+    if (!floats_close(r5, SHAPING_W_HITCOUNT, 1e-5f)) FAIL(name, "hit-count bonus wrong");
+    if (agg.shaped_reward_execs != 2) FAIL(name, "shaped_reward_execs counter wrong");
+
+    PASS(name);
+    return 0;
+}
+
 int main(void)
 {
     int failures = 0;
@@ -842,10 +892,11 @@ int main(void)
     failures += test_env10_custom_fuzz_matrix();
     failures += test_env3_shm_harvest_and_dedup();
     failures += test_dl_energy_fuzz_count();
+    failures += test_dense_reward_shaping();
 
     if (failures == 0) {
-        printf("\n[PASS] Aggregator & Mutator unit tests succeeded. (%d/17)\n",
-               17 - failures);
+        printf("\n[PASS] Aggregator & Mutator unit tests succeeded. (%d/18)\n",
+               18 - failures);
         return 0;
     } else {
         fprintf(stderr, "\n[FAIL] %d test(s) failed.\n", failures);

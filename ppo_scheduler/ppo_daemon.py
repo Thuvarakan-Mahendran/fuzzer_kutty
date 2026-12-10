@@ -431,6 +431,70 @@ class PeriodicCheckpointManager:
             return False
 
 
+class MetaEpisode:
+    """First-order MAML task episode run inside one campaign (meta-learning extension).
+
+    Phases:
+      adapt   – normal synchronous PPO updates from the loaded initialisation theta
+                until `inner_updates` updates have completed (theta -> theta').
+      measure – theta' frozen; the next `meta_grad_rollouts` full rollouts are
+                collected with it and the PPO-loss gradient at theta' is
+                accumulated (no parameter or normalizer change).
+      frozen  – gradient written to `out_path`; inference only until AFL++ stops.
+    """
+
+    def __init__(self, inner_updates: int, meta_grad_rollouts: int, out_path: str) -> None:
+        self.inner_updates = int(inner_updates)
+        self.meta_grad_rollouts = int(meta_grad_rollouts)
+        self.out_path = out_path
+        self.phase = "adapt" if self.inner_updates > 0 else "measure"
+        self.updates_done = 0
+        self.grad_sum: Optional[Dict[str, Dict[str, Any]]] = None
+        self.grad_rollouts = 0
+        self.diag: List[Dict[str, float]] = []
+
+    def after_update(self) -> None:
+        self.updates_done += 1
+        if self.phase == "adapt" and self.updates_done >= self.inner_updates:
+            self.phase = "measure"
+            logger.info("[meta] adaptation finished after %d PPO updates; measuring theta' "
+                        "on %d rollouts", self.updates_done, self.meta_grad_rollouts)
+
+    def add_gradient(self, res: Dict[str, Any]) -> None:
+        grads = res["grads"]
+        if self.grad_sum is None:
+            self.grad_sum = {k: {n: g.clone() for n, g in v.items()} for k, v in grads.items()}
+        else:
+            for k, v in grads.items():
+                for n, g in v.items():
+                    self.grad_sum[k][n] += g
+        self.grad_rollouts += 1
+        self.diag.append({k: res[k] for k in ("policy_loss", "value_loss", "entropy",
+                                                 "mean_reward", "nonzero_reward_frac")})
+        if self.grad_rollouts >= self.meta_grad_rollouts:
+            self._write()
+            self.phase = "frozen"
+
+    def _write(self) -> None:
+        import torch
+        assert self.grad_sum is not None
+        mean = {k: {n: g / float(self.grad_rollouts) for n, g in v.items()}
+                for k, v in self.grad_sum.items()}
+        payload = {
+            "format": "fomaml_grad_v1",
+            "grads": mean,
+            "inner_updates": self.updates_done,
+            "grad_rollouts": self.grad_rollouts,
+            "diagnostics": self.diag,
+        }
+        os.makedirs(os.path.dirname(os.path.abspath(self.out_path)), exist_ok=True)
+        tmp = f"{self.out_path}.tmp.{os.getpid()}"
+        torch.save(payload, tmp)
+        os.replace(tmp, self.out_path)
+        logger.info("[meta] wrote meta-gradient (%d rollouts at theta') to %s",
+                    self.grad_rollouts, self.out_path)
+
+
 def handle_client(
     conn: Any,
     agent: PPOAgent,
@@ -440,6 +504,8 @@ def handle_client(
     metrics_recorder: Optional[PPOMetricsRecorder] = None,
     ckpt_manager: Optional[PeriodicCheckpointManager] = None,
     stop_event: Optional[threading.Event] = None,
+    episode: Optional[MetaEpisode] = None,
+    run_stats: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Handle one AFL++ client session with synchronous on-policy PPO updates.
 
@@ -506,6 +572,10 @@ def handle_client(
                 req = unpack_mut_req(data)
                 deferred_reward = req["deferred_reward"]
                 queue_cur_changed = req["queue_cur_changed"]
+                if run_stats is not None and last_action is not None:
+                    run_stats["rewarded_decisions"] += 1
+                    if deferred_reward != 0.0:
+                        run_stats["nonzero_rewards"] += 1
                 delta_edges = req.get("delta_edges")
                 found_crash = req.get("found_crash")
                 found_new_bug = req.get("found_new_bug")
@@ -525,7 +595,9 @@ def handle_client(
                         found_new_bug=found_new_bug,
                     )
 
-                    if enable_training and buffer is not None and last_norm_state is not None:
+                    collecting = not (episode is not None and episode.phase == "frozen")
+                    if (enable_training and collecting and buffer is not None
+                            and last_norm_state is not None):
                         # Normalize s_{t+1} under the SAME frozen collection normalizer (record_stats=False
                         # avoids double-counting raw_state when it is normalized for action selection below)
                         next_norm_state = agent.normalize_state(raw_state, record_stats=False)
@@ -542,7 +614,16 @@ def handle_client(
                         )
 
                         # 3. Synchronous rollout boundary: pause fuzzing until PPO optimization finishes
-                        if buffer.is_full():
+                        if buffer.is_full() and episode is not None and episode.phase == "measure":
+                            completed_rollouts += 1
+                            try:
+                                episode.add_gradient(agent.compute_meta_gradient(buffer))
+                            except Exception as exc:
+                                failed_updates += 1
+                                logger.error("Meta-gradient computation failed: %s", exc)
+                                break
+                            buffer.clear()
+                        elif buffer.is_full():
                             completed_rollouts += 1
                             try:
                                 t_upd = time.monotonic()
@@ -560,6 +641,14 @@ def handle_client(
 
                             successful_updates += 1
                             total_train_ms += upd_ms
+                            if run_stats is not None:
+                                run_stats["ppo_updates"] += 1
+                                run_stats["train_ms"] += upd_ms
+                                run_stats["last_entropy"] = float(metrics["entropy"])
+                                if abs(float(metrics["policy_loss"])) > 0.0:
+                                    run_stats["updates_with_signal"] += 1
+                            if episode is not None:
+                                episode.after_update()
                             latest_training_entropy = float(metrics["entropy"])
 
                             logger.info(
@@ -587,7 +676,8 @@ def handle_client(
                                 ckpt_manager.maybe_save_periodic(agent)
 
                 # 4. Normalize current state under active normalizer & select next operator
-                norm_state = agent.normalize_state(raw_state, record_stats=enable_training)
+                record = enable_training and not (episode is not None and episode.phase != "adapt")
+                norm_state = agent.normalize_state(raw_state, record_stats=record)
                 action, log_prob, value = agent.select_action(
                     norm_state, deterministic=False, already_normalized=True
                 )
@@ -708,6 +798,24 @@ def main() -> None:
         help="Fault reward mode ('crash_only' or 'generalized_fault'; ENV-3)",
     )
     parser.add_argument("--no-train", action="store_true", help="Inference-only mode (disable online training)")
+    # ---- Meta-learning extension -------------------------------------------------
+    parser.add_argument("--mask-coverage", action="store_true",
+                        help="Zero the 128 target-specific coverage bits of the state")
+    parser.add_argument("--reset-normalizer", action="store_true",
+                        help="After --load-checkpoint, discard the loaded state-normalizer statistics")
+    parser.add_argument("--fresh-optimizer", action="store_true",
+                        help="After --load-checkpoint, start with fresh Adam optimizers")
+    parser.add_argument("--actor-lr", type=float, default=None, help="Actor learning rate (default: config)")
+    parser.add_argument("--critic-lr", type=float, default=None, help="Critic learning rate (default: config)")
+    parser.add_argument("--seed", type=int, default=None, help="Seed torch/numpy (fresh weights, sampling)")
+    parser.add_argument("--inner-updates", type=int, default=0,
+                        help="FOMAML episode: PPO updates before theta' is frozen (0 = off)")
+    parser.add_argument("--meta-grad-rollouts", type=int, default=0,
+                        help="FOMAML episode: rollouts at theta' used for the meta-gradient")
+    parser.add_argument("--meta-grad-out", type=str, default="",
+                        help="FOMAML episode: output path of the meta-gradient file")
+    parser.add_argument("--init-only", type=str, default="",
+                        help="Write a freshly initialised checkpoint to this path and exit")
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose debug logging")
     args = parser.parse_args()
 
@@ -719,14 +827,39 @@ def main() -> None:
         stream=sys.stderr,
     )
 
-    config = PPOConfig(
+    if args.seed is not None:
+        import random as _random
+        import torch as _torch
+        _random.seed(args.seed)
+        np.random.seed(args.seed)
+        _torch.manual_seed(args.seed)
+
+    cfg_kwargs: Dict[str, Any] = dict(
         ACTION_DIM=TOTAL_OPERATORS,
         REWARD_MODE=args.reward_mode,
         ROLLOUT_LENGTH=128,
         ENTROPY_COEF=args.entropy_coef,
         CHECKPOINT_INTERVAL_SECONDS=args.checkpoint_interval,
+        MASK_COVERAGE=bool(args.mask_coverage),
     )
+    if args.actor_lr is not None:
+        cfg_kwargs["ACTOR_LR"] = args.actor_lr
+    if args.critic_lr is not None:
+        cfg_kwargs["CRITIC_LR"] = args.critic_lr
+    config = PPOConfig(**cfg_kwargs)
     agent = PPOAgent(config)
+
+    if args.init_only:
+        agent.save(args.init_only, environment="live_afl")
+        logger.info("Wrote freshly initialised checkpoint to %s", args.init_only)
+        return
+
+    episode: Optional[MetaEpisode] = None
+    if args.inner_updates > 0 or args.meta_grad_rollouts > 0:
+        if args.meta_grad_rollouts <= 0 or not args.meta_grad_out or args.no_train:
+            logger.error("FOMAML episode needs --meta-grad-rollouts > 0, --meta-grad-out and training on")
+            sys.exit(2)
+        episode = MetaEpisode(args.inner_updates, args.meta_grad_rollouts, args.meta_grad_out)
 
     # PPO-11 Step 2: Explicit initialization behaviour (fail fast on invalid load checkpoint)
     if args.load_checkpoint:
@@ -747,6 +880,12 @@ def main() -> None:
         except Exception as exc:
             logger.error("Failed to restore PPO checkpoint %s: %s", args.load_checkpoint, exc)
             sys.exit(1)
+        if args.reset_normalizer:
+            agent.reset_normalizer()
+            logger.info("Loaded normalizer statistics discarded (--reset-normalizer)")
+        if args.fresh_optimizer:
+            agent.reset_optimizers(args.actor_lr, args.critic_lr)
+            logger.info("Fresh Adam optimizers (--fresh-optimizer)")
     else:
         logger.info(
             "Initialized fresh PPOAgent (state_dim=%d, schema_v=%d, action_dim=%d, "
@@ -776,6 +915,12 @@ def main() -> None:
     agent.select_action(dummy_state, deterministic=False, record_stats=False)
     agent.pop_collection_monitoring()
     logger.info("PyTorch policy network warmed up.")
+
+    run_stats: Dict[str, Any] = {
+        "rewarded_decisions": 0, "nonzero_rewards": 0, "ppo_updates": 0,
+        "updates_with_signal": 0, "train_ms": 0.0, "last_entropy": None,
+    }
+    run_t0 = time.monotonic()
 
     server = IPCServer(socket_path=args.sock)
     stop_event = threading.Event()
@@ -812,6 +957,8 @@ def main() -> None:
                 metrics_recorder=metrics_recorder,
                 ckpt_manager=ckpt_manager,
                 stop_event=stop_event,
+                episode=episode,
+                run_stats=run_stats,
             )
             if res["failed_updates"] > 0:
                 logger.error("Stopping daemon due to unrecoverable PPO training failure.")
@@ -819,6 +966,26 @@ def main() -> None:
     finally:
         if ckpt_manager is not None:
             ckpt_manager.save_final(agent)
+        if metrics_dir:
+            summary = dict(run_stats)
+            n = max(summary["rewarded_decisions"], 1)
+            summary["nonzero_reward_frac"] = summary["nonzero_rewards"] / n
+            summary["update_signal_frac"] = (summary["updates_with_signal"]
+                                             / max(summary["ppo_updates"], 1))
+            summary["wall_s"] = time.monotonic() - run_t0
+            summary["mask_coverage"] = bool(args.mask_coverage)
+            summary["loaded_checkpoint"] = args.load_checkpoint or None
+            if episode is not None:
+                summary["meta_phase"] = episode.phase
+                summary["meta_inner_updates"] = episode.updates_done
+                summary["meta_grad_rollouts"] = episode.grad_rollouts
+                summary["meta_grad_written"] = episode.phase == "frozen"
+            try:
+                os.makedirs(metrics_dir, exist_ok=True)
+                with open(os.path.join(metrics_dir, "ppo_run_summary.json"), "w") as fh:
+                    json.dump(summary, fh, indent=2)
+            except OSError as exc:
+                logger.warning("Could not write run summary: %s", exc)
         server.close()
         logger.info("PPO Learning Daemon shut down cleanly.")
 

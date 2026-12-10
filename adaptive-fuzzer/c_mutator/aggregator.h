@@ -77,6 +77,26 @@ typedef enum {
     AGG_REWARD_GENERALIZED_FAULT = 1  /* R = d_cov + 10*(I_crash || I_bug) + I_novel*/
 } agg_reward_mode_t;
 
+/*
+ * Reward shaping (meta-learning extension, opt-in via FUZZ_REWARD_SHAPING=dense).
+ * The base reward above is non-zero for <1% of executions once coverage
+ * saturates, which leaves PPO with no learning signal. Dense shaping adds two
+ * small partial-progress terms on top of the unchanged base reward:
+ *   + SHAPING_W_HITCOUNT  if AFL++ queued the input although it found no new
+ *                         edge (new hit-count bucket, AFL++'s own criterion)
+ *   + SHAPING_W_LOCAL * min(local_new, SHAPING_LOCAL_CAP) / SHAPING_LOCAL_CAP
+ *                         local_new = edges not yet seen by any mutant of the
+ *                         current parent seed (and not globally new)
+ */
+typedef enum {
+    AGG_SHAPING_NONE  = 0,
+    AGG_SHAPING_DENSE = 1
+} agg_shaping_t;
+
+#define SHAPING_W_HITCOUNT  0.25f
+#define SHAPING_W_LOCAL     0.50f
+#define SHAPING_LOCAL_CAP   4u
+
 /* -------------------------------------------------------------------------
  * afl_snapshot_t – Decoupled abstraction of one point-in-time AFL++ state.
  * ------------------------------------------------------------------------- */
@@ -128,11 +148,21 @@ typedef struct {
     float    cov_gain_ema;                    /* Bounded EMA of step novelty      */
     uint16_t last_executed_op;                /* Last confirmed operator ID       */
     uint8_t  has_completed_op;                /* 1 once >= 1 op finished          */
+
+    /* Dense reward shaping (agg_shaping_t) */
+    uint8_t  shaping;                         /* agg_shaping_t                    */
+    uint32_t prev_queued;                     /* afl->queued_items at last snap   */
+    uint32_t last_local_new;                  /* Seed-local new edges last step   */
+    uint8_t  last_hitcount_novel;             /* Queued without a new edge        */
+    uint64_t shaped_reward_execs;             /* Execs with shaping reward > 0    */
+    uint64_t nonzero_reward_execs;            /* Execs with total reward != 0     */
+    uint8_t  seed_seen[AFL_BITMAP_BYTES];     /* Edges hit by current seed's mutants */
 } aggregator_t;
 
 void agg_init(aggregator_t *agg);
 
 void agg_set_reward_mode(aggregator_t *agg, agg_reward_mode_t mode);
+void agg_set_shaping(aggregator_t *agg, agg_shaping_t shaping);
 
 void agg_fold_bitmap(const uint8_t *trace_bits, size_t size,
                      uint8_t out_cov[16]);

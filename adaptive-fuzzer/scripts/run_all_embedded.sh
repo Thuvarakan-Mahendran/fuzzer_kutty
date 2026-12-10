@@ -3,7 +3,7 @@
 # run_all_embedded.sh – Embedded (Modbus/UART) campaign matrix under QEMU, then report.
 #
 # Runs run_campaign.sh sequentially for every (target, arch, mode):
-#   targets: modbus uart
+#   targets: modbus uart  (cmux opt-in via --targets)
 #   archs  : arm riscv                (AFL++ QEMU mode, -Q, user-mode emulation)
 #   modes  : stock_afl adaptive       (AFL++ baseline vs our adaptive fuzzer)
 # => 8 campaigns by default, 900 s each (~2 h of fuzzing, plus crash triage). Sequential on
@@ -23,7 +23,7 @@
 # Options:
 #   --duration SECONDS          Per-campaign duration (default: 900)
 #   --root DIR                  Output root (default: <project>/fuzzing_out/embedded_<timestamp>)
-#   --targets "a b"             Subset of: modbus uart
+#   --targets "a b"             Subset of: modbus uart cmux
 #   --archs "a b"               Subset of: arm riscv
 #   --modes "a b"               Subset of: stock_afl adaptive random   (default: stock_afl adaptive)
 #   --python PATH               Python interpreter (default: python3)
@@ -43,13 +43,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 RESEARCH_DIR="$(dirname "$PROJECT_DIR")"
 
-TARGETS_ALL="modbus uart"
+TARGETS_ALL="modbus uart cmux"
 ARCHS_ALL="arm riscv"
 MODES_ALL="stock_afl adaptive random"
 
 DURATION=900
 ROOT=""
-TARGETS="$TARGETS_ALL"
+TARGETS="modbus uart"   # cmux is opt-in: --targets "cmux"
 ARCHS="$ARCHS_ALL"
 MODES="stock_afl adaptive"
 PYTHON_BIN="${PYTHON_BIN:-python3}"

@@ -45,7 +45,8 @@ import matplotlib.pyplot as plt  # noqa: E402
 MODE_LABEL = {"stock_afl": "AFL++", "adaptive": "Adaptive", "random": "Random"}
 MODE_ORDER = ["stock_afl", "adaptive"]
 MODE_COLOR = {"stock_afl": "#1f77b4", "adaptive": "#ff7f0e", "random": "#2ca02c"}
-CONFIG_ORDER = [("modbus", "arm"), ("modbus", "riscv"), ("uart", "arm"), ("uart", "riscv")]
+CONFIG_ORDER = [("modbus", "arm"), ("modbus", "riscv"), ("uart", "arm"), ("uart", "riscv"),
+                ("cmux", "arm"), ("cmux", "riscv")]
 
 # (key, column title, formatter)
 METRICS: List[Tuple[str, str]] = [
@@ -280,7 +281,8 @@ def fig_edges_over_time(camps: List[Dict[str, Any]], out_dir: str,
         return []
     max_s = max((t for c in camps for t, _ in c["timeline"]), default=1.0)
     xlabel, div = _time_unit(max_s)
-    fig, axes = plt.subplots(2, 2, figsize=(10, 7))
+    nrows = max(2, (len(configs) + 1) // 2)
+    fig, axes = plt.subplots(nrows, 2, figsize=(10, 3.5 * nrows))
     flat = list(axes.flat)
     for i, ax in enumerate(flat):
         if i >= len(configs):
@@ -297,7 +299,7 @@ def fig_edges_over_time(camps: List[Dict[str, Any]], out_dir: str,
                 ax.plot(xs, ys, "o", color=MODE_COLOR[mode], label=MODE_LABEL[mode])
             else:
                 ax.plot(xs, ys, color=MODE_COLOR[mode], linewidth=1.8, label=MODE_LABEL[mode])
-        ax.set_title(f"({'abcd'[i]}) {target} — {arch}", fontsize=10)
+        ax.set_title(f"({'abcdefgh'[i]}) {target} — {arch}", fontsize=10)
         ax.set_xlabel(xlabel)
         ax.set_ylabel("Edges found (all code)")
         vals = [e for m in MODE_ORDER if (target, arch, m) in idx for _, e in idx[(target, arch, m)]["timeline"]]

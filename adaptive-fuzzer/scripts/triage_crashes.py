@@ -42,6 +42,7 @@ from typing import Any, Dict, List, Optional, Tuple
 TARGET_SOURCES: Dict[str, Tuple[str, ...]] = {
     "modbus": ("modbus_rtu.c", "modbus_server.c", "harness_modbus.c"),
     "uart": ("uart_async_rx.c", "harness_uart.c"),
+    "cmux": ("modem_cmux.c", "modem_pipe.c", "zephyr_compat.c", "harness_cmux.c"),
 }
 
 QEMU_USER = {"arm": "qemu-arm", "riscv": "qemu-riscv64"}
@@ -314,7 +315,7 @@ def main() -> int:
     ap.add_argument("--out-dir", required=True, help="Campaign output directory")
     ap.add_argument("--binary", required=True, help="Cross-compiled target binary (with debug info)")
     ap.add_argument("--arch", required=True, choices=sorted(QEMU_USER))
-    ap.add_argument("--target", default="", help="modbus|uart (default: from manifest.json / binary name)")
+    ap.add_argument("--target", default="", help="modbus|uart|cmux (default: from manifest.json / binary name)")
     ap.add_argument("--max-crashes", type=int, default=150, help="Replay at most N crashes (evenly sampled, earliest kept)")
     ap.add_argument("--timeout", type=int, default=30, help="Per-crash gdb timeout in seconds")
     ap.add_argument("--output", default="", help="Output JSON (default: <out-dir>/evaluation/crash_triage.json)")

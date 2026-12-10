@@ -69,6 +69,12 @@ class PPOConfig:
     REWARD_MODE: str = "crash_only"
     """Fault reward semantics ('crash_only' or 'generalized_fault'; ENV-3)."""
 
+    # Meta-learning extension: zero the 128 hashed coverage bits (state[0:128]).
+    # Their meaning is target-specific (edge IDs hashed into bins), so weights
+    # learned on them cannot transfer between firmware targets.
+    MASK_COVERAGE: bool = False
+    """Zero state[0:128] after normalization (meta-learning experiments)."""
+
     # ---- Discount and GAE ---------------------------------------------------
     GAMMA: float = 0.95
     GAE_LAMBDA: float = 0.95

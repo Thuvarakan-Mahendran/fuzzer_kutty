@@ -25,12 +25,26 @@ BUILD_RISCV    := build/riscv
 
 MODBUS_SRCS    := targets/modbus/modbus_rtu.c targets/modbus/modbus_server.c targets/modbus/harness_modbus.c
 UART_SRCS      := targets/uart/uart_async_rx.c targets/uart/harness_uart.c
+CMUX_SRCS      := targets/cmux/modem_cmux.c targets/cmux/modem_pipe.c \
+                  targets/cmux/zephyr_compat.c targets/cmux/harness_cmux.c
 
 MODBUS_HDRS    := targets/modbus/include/zephyr_compat.h
 UART_HDRS      := targets/uart/include/zephyr_compat.h
+CMUX_HDRS      := targets/cmux/include/zephyr_compat.h targets/cmux/include/modem_cmux.h build/.cmux_flags
 
 MODBUS_INC     := -Itargets/modbus/include
 UART_INC       := -Itargets/uart/include
+CMUX_INC       := -Itargets/cmux/include
+# CMUX variant flags (see targets/cmux/README.md):
+#   default         NULL frame.data fault fixed (upstream-style), FCS bypassed;
+#                   used for all campaigns (the trivial fault would dominate them)
+#   CMUX_FLAGS=     original v3.7.0 behaviour, NULL frame.data fault present
+#   CMUX_FLAGS='-DCMUX_PATCH_FCS_DATA_PTR=1 -DCMUX_FCS_BYPASS=0'  also enforce FCS
+CMUX_FLAGS     ?= -DCMUX_PATCH_FCS_DATA_PTR=1
+# Record the flags in a stamp file so that changing CMUX_FLAGS forces a rebuild
+# (otherwise make would keep a binary built with different flags).
+CMUX_STAMP     := build/.cmux_flags
+$(shell mkdir -p build; echo '$(CMUX_FLAGS)' | cmp -s - $(CMUX_STAMP) || echo '$(CMUX_FLAGS)' > $(CMUX_STAMP))
 
 # -----------------------------------------------------------------------------
 # Tier A: Native compilation (Rule 1 & ENV-8 Sanitized vs Unsanitized)
@@ -52,12 +66,14 @@ MODBUS_NATIVE        := $(BUILD_NATIVE)/fuzzer_modbus_native
 UART_NATIVE          := $(BUILD_NATIVE)/fuzzer_uart_native
 MODBUS_NATIVE_NOASAN := $(BUILD_NATIVE)/fuzzer_modbus_native_noasan
 UART_NATIVE_NOASAN   := $(BUILD_NATIVE)/fuzzer_uart_native_noasan
+CMUX_NATIVE          := $(BUILD_NATIVE)/fuzzer_cmux_native
+CMUX_NATIVE_NOASAN   := $(BUILD_NATIVE)/fuzzer_cmux_native_noasan
 
-.PHONY: native native_modbus native_uart native_noasan native_modbus_noasan native_uart_noasan
+.PHONY: native native_modbus native_uart native_cmux native_noasan native_modbus_noasan native_uart_noasan native_cmux_noasan
 
-native: native_modbus native_uart native_noasan
+native: native_modbus native_uart native_cmux native_noasan
 
-native_noasan: native_modbus_noasan native_uart_noasan
+native_noasan: native_modbus_noasan native_uart_noasan native_cmux_noasan
 
 native_modbus: $(MODBUS_NATIVE)
 $(MODBUS_NATIVE): $(MODBUS_SRCS) $(MODBUS_HDRS) | $(BUILD_NATIVE)
@@ -68,6 +84,16 @@ native_uart: $(UART_NATIVE)
 $(UART_NATIVE): $(UART_SRCS) $(UART_HDRS) | $(BUILD_NATIVE)
 	AFL_CC=$(REAL_CLANG) $(AFL_WRAPPER) --afl-llvm $(NATIVE_CFLAGS) $(UART_INC) $(UART_SRCS) -o $@
 	@echo "[Tier A / ASan] Built $@"
+
+native_cmux: $(CMUX_NATIVE)
+$(CMUX_NATIVE): $(CMUX_SRCS) $(CMUX_HDRS) | $(BUILD_NATIVE)
+	AFL_CC=$(REAL_CLANG) $(AFL_WRAPPER) --afl-llvm $(NATIVE_CFLAGS) $(CMUX_FLAGS) $(CMUX_INC) $(CMUX_SRCS) -o $@
+	@echo "[Tier A / ASan] Built $@"
+
+native_cmux_noasan: $(CMUX_NATIVE_NOASAN)
+$(CMUX_NATIVE_NOASAN): $(CMUX_SRCS) $(CMUX_HDRS) | $(BUILD_NATIVE)
+	AFL_CC=$(REAL_CLANG) $(AFL_WRAPPER) --afl-llvm $(NATIVE_NOASAN_CFLAGS) $(CMUX_FLAGS) $(CMUX_INC) $(CMUX_SRCS) -o $@
+	@echo "[Tier A / NoASan] Built $@"
 
 native_modbus_noasan: $(MODBUS_NATIVE_NOASAN)
 $(MODBUS_NATIVE_NOASAN): $(MODBUS_SRCS) $(MODBUS_HDRS) | $(BUILD_NATIVE)
@@ -95,13 +121,15 @@ CROSS_CFLAGS   := -O2 -static -g -Wall -Wextra \
 
 MODBUS_ARM     := $(BUILD_ARM)/fuzzer_modbus_arm
 UART_ARM       := $(BUILD_ARM)/fuzzer_uart_arm
+CMUX_ARM       := $(BUILD_ARM)/fuzzer_cmux_arm
 
 MODBUS_RISCV   := $(BUILD_RISCV)/fuzzer_modbus_riscv
 UART_RISCV     := $(BUILD_RISCV)/fuzzer_uart_riscv
+CMUX_RISCV     := $(BUILD_RISCV)/fuzzer_cmux_riscv
 
-.PHONY: arm arm_modbus arm_uart riscv riscv_modbus riscv_uart
+.PHONY: arm arm_modbus arm_uart arm_cmux riscv riscv_modbus riscv_uart riscv_cmux
 
-arm: arm_modbus arm_uart
+arm: arm_modbus arm_uart arm_cmux
 
 arm_modbus: $(MODBUS_ARM)
 $(MODBUS_ARM): $(MODBUS_SRCS) $(MODBUS_HDRS) | $(BUILD_ARM)
@@ -113,7 +141,12 @@ $(UART_ARM): $(UART_SRCS) $(UART_HDRS) | $(BUILD_ARM)
 	$(ARM_CC) $(CROSS_CFLAGS) $(UART_INC) $(UART_SRCS) -o $@
 	@echo "[Tier B / ARM] Built $@"
 
-riscv: riscv_modbus riscv_uart
+arm_cmux: $(CMUX_ARM)
+$(CMUX_ARM): $(CMUX_SRCS) $(CMUX_HDRS) | $(BUILD_ARM)
+	$(ARM_CC) $(CROSS_CFLAGS) $(CMUX_FLAGS) $(CMUX_INC) $(CMUX_SRCS) -o $@
+	@echo "[Tier B / ARM] Built $@"
+
+riscv: riscv_modbus riscv_uart riscv_cmux
 
 riscv_modbus: $(MODBUS_RISCV)
 $(MODBUS_RISCV): $(MODBUS_SRCS) $(MODBUS_HDRS) | $(BUILD_RISCV)
@@ -129,6 +162,11 @@ $(UART_RISCV): $(UART_SRCS) $(UART_HDRS) | $(BUILD_RISCV)
 # all: build every tier
 # -----------------------------------------------------------------------------
 
+riscv_cmux: $(CMUX_RISCV)
+$(CMUX_RISCV): $(CMUX_SRCS) $(CMUX_HDRS) | $(BUILD_RISCV)
+	$(RISCV_CC) $(CROSS_CFLAGS) $(CMUX_FLAGS) $(CMUX_INC) $(CMUX_SRCS) -o $@
+	@echo "[Tier B / RISC-V] Built $@"
+
 .PHONY: all
 all: native arm riscv
 	@echo "[all] All tiers built."
@@ -137,7 +175,7 @@ all: native arm riscv
 # Smoke tests (single-run with /dev/null as the corpus seed)
 # -----------------------------------------------------------------------------
 
-.PHONY: run_modbus run_uart
+.PHONY: run_modbus run_uart run_cmux
 
 run_modbus: $(MODBUS_NATIVE)
 	@echo "[smoke] Running Modbus harness with empty input …"
@@ -146,6 +184,10 @@ run_modbus: $(MODBUS_NATIVE)
 run_uart: $(UART_NATIVE)
 	@echo "[smoke] Running UART harness with empty input …"
 	echo -n "" | $(UART_NATIVE) && echo "PASS" || echo "FAIL (non-zero exit)"
+
+run_cmux: $(CMUX_NATIVE)
+	@echo "[smoke] Replaying CMUX seeds …"
+	@for f in corpus/cmux_seeds/*.bin; do $(CMUX_NATIVE) $$f || { echo "FAIL $$f"; exit 1; }; done; echo "PASS"
 
 # -----------------------------------------------------------------------------
 # Seed corpus helpers
@@ -161,6 +203,7 @@ seeds:
 	printf '\x01\x06\x00\x01\x00\x03\x98\x69' > corpus/modbus_seeds/write_single_reg.bin
 	# Minimal UART seed: 4 bytes of incrementing data
 	printf '\x01\x02\x03\x04' > corpus/uart_seeds/simple_stream.bin
+	python3 scripts/gen_cmux_seeds.py corpus/cmux_seeds
 	@echo "[seeds] Initial corpus seeds created."
 
 # -----------------------------------------------------------------------------

@@ -12,7 +12,11 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define TRACE_DIR "/dev/shm/afl_dl_traces"
+#define TRACE_DIR_DEFAULT "/dev/shm/afl_dl_traces"
+/* Trace directory: $AFL_DL_TRACE_DIR if set (one per campaign, so parallel
+ * campaigns do not share or delete each other's traces), else the default. */
+const char *trace_dir_path(void);
+#define TRACE_DIR (trace_dir_path())
 #define TRACE_INITIAL_CAPACITY 4096
 
 /* Fault metadata flags (matching protocol.h struct trace_step) */

@@ -517,6 +517,20 @@ mutator_state_t *afl_custom_init(afl_state_t *afl, unsigned int seed)
         return NULL;
     }
 
+    /* Meta-learning extension: opt-in dense reward shaping (see aggregator.h) */
+    const char *shaping_env = getenv("FUZZ_REWARD_SHAPING");
+    if (shaping_env && strcmp(shaping_env, "dense") == 0) {
+        agg_set_shaping(&state->agg, AGG_SHAPING_DENSE);
+        fprintf(stderr, "[mutator] reward shaping: dense\n");
+    } else if (shaping_env && shaping_env[0] && strcmp(shaping_env, "none") != 0) {
+        fprintf(stderr,
+                "[mutator] ERROR: unsupported FUZZ_REWARD_SHAPING='%s' (expected 'none' or 'dense')\n",
+                shaping_env);
+        free(state->out_buf);
+        free(state);
+        return NULL;
+    }
+
     if (!init_lava_bug_channel(state)) {
         afl_custom_deinit(state);
         return NULL;

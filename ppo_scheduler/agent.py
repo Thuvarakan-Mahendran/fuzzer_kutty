@@ -308,6 +308,52 @@ class PPOAgent:
                 self.actor.train()
         return approx_kl
 
+    def _prepare_rollout(self, buffer: RolloutBuffer):
+        """Normalize rollout states, bootstrap V(s_T), compute GAE and return tensors.
+
+        Shared by update() and compute_meta_gradient() so both optimise the
+        identical PPO objective on identically prepared data.
+        """
+        cfg = self._config
+        if getattr(buffer, "states_normalized", True):
+            states_arr = np.stack(buffer._states, axis=0).astype(np.float32)
+            last_next_arr = np.asarray(buffer._next_states[-1], dtype=np.float32)
+        else:
+            states_arr = np.stack(
+                [self._preprocessor.normalize(s, record_stats=False) for s in buffer._states],
+                axis=0,
+            ).astype(np.float32)
+            last_next_arr = self._preprocessor.normalize(
+                buffer._next_states[-1], record_stats=False
+            ).astype(np.float32)
+
+        # Bootstrap value using collection critic & frozen rollout normalizer (PPO-5/6 Step 3)
+        last_tensor = torch.tensor(
+            last_next_arr, dtype=torch.float32
+        ).unsqueeze(0).to(self._device)
+
+        self.critic.eval()
+        with torch.no_grad():
+            next_value = float(self.critic(last_tensor).item())
+        self.critic.train()
+
+        if buffer._dones[-1]:
+            next_value = 0.0
+
+        buffer.compute_returns_and_advantages(
+            next_value=next_value,
+            gamma=cfg.GAMMA,
+            gae_lambda=cfg.GAE_LAMBDA,
+        )
+
+        all_states_t     = torch.tensor(states_arr, dtype=torch.float32).to(self._device)
+        all_actions_t    = torch.tensor(buffer._actions, dtype=torch.long).to(self._device)
+        all_log_probs_t  = torch.tensor(buffer._old_log_probs, dtype=torch.float32).to(self._device)
+        all_advantages_t = buffer._advantages.to(self._device)
+        all_returns_t    = buffer._returns.to(self._device)
+        return (all_states_t, all_actions_t, all_log_probs_t,
+                all_advantages_t, all_returns_t)
+
     def update(self, buffer: RolloutBuffer) -> Dict[str, Any]:
         """Perform up to PPO_EPOCHS × minibatch updates on a completed synchronous rollout.
 
@@ -331,42 +377,8 @@ class PPOAgent:
         saved_global_epoch = self._global_epoch
 
         try:
-            if getattr(buffer, "states_normalized", True):
-                states_arr = np.stack(buffer._states, axis=0).astype(np.float32)
-                last_next_arr = np.asarray(buffer._next_states[-1], dtype=np.float32)
-            else:
-                states_arr = np.stack(
-                    [self._preprocessor.normalize(s, record_stats=False) for s in buffer._states],
-                    axis=0,
-                ).astype(np.float32)
-                last_next_arr = self._preprocessor.normalize(
-                    buffer._next_states[-1], record_stats=False
-                ).astype(np.float32)
-
-            # Bootstrap value using collection critic & frozen rollout normalizer (PPO-5/6 Step 3)
-            last_tensor = torch.tensor(
-                last_next_arr, dtype=torch.float32
-            ).unsqueeze(0).to(self._device)
-
-            self.critic.eval()
-            with torch.no_grad():
-                next_value = float(self.critic(last_tensor).item())
-            self.critic.train()
-
-            if buffer._dones[-1]:
-                next_value = 0.0
-
-            buffer.compute_returns_and_advantages(
-                next_value=next_value,
-                gamma=cfg.GAMMA,
-                gae_lambda=cfg.GAE_LAMBDA,
-            )
-
-            all_states_t     = torch.tensor(states_arr, dtype=torch.float32).to(self._device)
-            all_actions_t    = torch.tensor(buffer._actions, dtype=torch.long).to(self._device)
-            all_log_probs_t  = torch.tensor(buffer._old_log_probs, dtype=torch.float32).to(self._device)
-            all_advantages_t = buffer._advantages.to(self._device)
-            all_returns_t    = buffer._returns.to(self._device)
+            (all_states_t, all_actions_t, all_log_probs_t,
+             all_advantages_t, all_returns_t) = self._prepare_rollout(buffer)
 
             # PPO-7 Step 4: Verify initial KL ≈ 0 before optimizer step 1
             initial_kl = self.calculate_approx_kl(all_states_t, all_actions_t, all_log_probs_t)
@@ -537,6 +549,77 @@ class PPOAgent:
     # ------------------------------------------------------------------
     # Safe Atomic Checkpointing (PPO-10, PPO-11, PPO-12, DOC-1)
     # ------------------------------------------------------------------
+
+    # ------------------------------------------------------------------
+    # Meta-learning support (first-order MAML)
+    # ------------------------------------------------------------------
+
+    def reset_normalizer(self) -> None:
+        """Discard loaded running statistics: start normalization as on a fresh agent."""
+        fresh = StatePreprocessor(self._config)
+        self._preprocessor.load_state_dict(fresh.state_dict())
+        self.last_normalized_state = None
+
+    def reset_optimizers(self, actor_lr: Optional[float] = None,
+                         critic_lr: Optional[float] = None) -> None:
+        """Fresh Adam optimizers (no moments carried over from another target)."""
+        self._actor_opt = torch.optim.Adam(
+            self.actor.parameters(), lr=actor_lr or self._config.ACTOR_LR)
+        self._critic_opt = torch.optim.Adam(
+            self.critic.parameters(), lr=critic_lr or self._config.CRITIC_LR)
+
+    def compute_meta_gradient(self, buffer: RolloutBuffer) -> Dict[str, Any]:
+        """Gradient of the PPO loss on `buffer` at the current parameters, WITHOUT stepping.
+
+        Used for the first-order MAML outer update: the rollout was collected
+        with the adapted parameters theta' frozen, so the PPO ratio is 1 and the
+        clipped surrogate reduces to the policy-gradient loss at theta'. The
+        same loss terms (policy, value, entropy) as update() are used.
+
+        Returns a dict with "actor"/"critic" name->gradient tensors (CPU) and
+        scalar diagnostics.
+        """
+        if len(buffer) == 0:
+            raise ValueError("Cannot compute a meta-gradient from an empty RolloutBuffer.")
+        cfg = self._config
+        (states_t, actions_t, old_lp_t, adv_t, ret_t) = self._prepare_rollout(buffer)
+
+        self.actor.train()
+        self.critic.train()
+        dist = self.actor.get_distribution(states_t)
+        new_lp = dist.log_prob(actions_t)
+        ent = entropy_loss(dist)
+        values = self.critic(states_t)
+        p_loss = ppo_policy_loss(new_lp, old_lp_t, adv_t, cfg.CLIP_EPSILON)
+        v_loss = value_loss(values, ret_t)
+        total = combined_loss(p_loss, v_loss, ent, cfg.VALUE_COEF, cfg.ENTROPY_COEF)
+        if not torch.isfinite(total):
+            raise RuntimeError(f"Non-finite meta loss: {total.item()}")
+
+        self._actor_opt.zero_grad()
+        self._critic_opt.zero_grad()
+        total.backward()
+        grads = {
+            "actor": {n: (p.grad.detach().cpu().clone() if p.grad is not None
+                          else torch.zeros_like(p, device="cpu"))
+                      for n, p in self.actor.named_parameters()},
+            "critic": {n: (p.grad.detach().cpu().clone() if p.grad is not None
+                           else torch.zeros_like(p, device="cpu"))
+                       for n, p in self.critic.named_parameters()},
+        }
+        self._actor_opt.zero_grad()
+        self._critic_opt.zero_grad()
+
+        rewards = np.asarray(buffer._rewards, dtype=np.float32)
+        return {
+            "grads": grads,
+            "policy_loss": float(p_loss.item()),
+            "value_loss": float(v_loss.item()),
+            "entropy": float(ent.item()),
+            "mean_reward": float(rewards.mean()),
+            "nonzero_reward_frac": float((rewards != 0).mean()),
+            "n": int(len(buffer)),
+        }
 
     def save(self, path: str, environment: str = "live_afl") -> None:
         """Atomically save actor, critic, optimizers, config, and tensor-encoded normalizer.

@@ -29,7 +29,7 @@ from typing import List, Optional, Tuple
 import numpy as np
 
 # Default trace directory (tmpfs for memory-speed I/O)
-DEFAULT_TRACE_DIR: str = "/dev/shm/afl_dl_traces"
+DEFAULT_TRACE_DIR: str = os.environ.get("AFL_DL_TRACE_DIR") or "/dev/shm/afl_dl_traces"
 
 # Binary format constants
 _HEADER_FMT: str = "<II"        # seed_id (uint32), trace_len (uint32)
