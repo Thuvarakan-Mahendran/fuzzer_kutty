@@ -141,15 +141,39 @@ def run_campaign(
         proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT,
                                 cwd=PROJECT_DIR, env=env, start_new_session=True)
         deadline = t0 + wall_cap_s + 300
+        stop_t = 0.0
+        last_int = 0.0
         while proc.poll() is None:
+            now = time.monotonic()
             if stop_file and not stopped_early and os.path.isfile(stop_file):
-                for pid in _find_afl_pids(out_dir):
+                stopped_early = True
+                stop_t = now
+            if stopped_early:
+                # Only the gradient file is needed now. AFL++ can stay blocked inside
+                # the custom mutator once the PPO daemon stops answering, so a single
+                # SIGINT is not enough: repeat it, then end the whole campaign.
+                waited = now - stop_t
+                if waited < 30 and now - last_int >= 5:
+                    for pid in _find_afl_pids(out_dir):
+                        try:
+                            os.kill(pid, signal.SIGINT)
+                        except ProcessLookupError:
+                            pass
+                    last_int = now
+                elif waited >= 30:
+                    sig = signal.SIGTERM if waited < 60 else signal.SIGKILL
+                    if sig != getattr(proc, "_afz_last_sig", None):
+                        log(f"  AFL++ did not stop on SIGINT, sending {sig.name}: {out_dir}")
+                        proc._afz_last_sig = sig
                     try:
-                        os.kill(pid, signal.SIGINT)
+                        os.killpg(proc.pid, sig)
                     except ProcessLookupError:
                         pass
-                stopped_early = True
-            if time.monotonic() > deadline:
+                    if sig == signal.SIGKILL:
+                        break
+                    time.sleep(2)
+                    continue
+            if now > deadline:
                 log(f"  timeout, killing {out_dir}")
                 try:
                     os.killpg(proc.pid, signal.SIGTERM)
