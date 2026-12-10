@@ -871,6 +871,37 @@ static int test_dense_reward_shaping(void)
     return 0;
 }
 
+/* A crashing/timed-out execution leaves AFL++'s simplify_trace() output in the
+ * shared map (0x01 = not hit, 0x80 = hit, zero words -> 0x0101010101010101).
+ * It must not count as ~65k new edges nor poison the global coverage map. */
+static int test_simplified_crash_map_ignored(void)
+{
+    const char *name = "test_simplified_crash_map_ignored";
+    static aggregator_t agg;
+    static uint8_t bm[AFL_BITMAP_BYTES];
+    agg_init(&agg);
+    afl_snapshot_t snap = { .trace_bits = bm, .bitmap_size = AFL_BITMAP_BYTES };
+
+    memset(bm, 0, sizeof(bm)); bm[10] = 1;
+    float r1 = agg_compute_reward(&agg, &snap);
+    if (!floats_close(r1, 2.0f, 1e-5f)) FAIL(name, "baseline new edge reward wrong");
+
+    /* Crash execution: simplified map, crash saved -> only the +10 bonus */
+    memset(bm, 0x01, sizeof(bm)); bm[10] = 0x80; bm[30] = 0x80;
+    snap.saved_crashes = 1;
+    float r2 = agg_compute_reward(&agg, &snap);
+    if (!floats_close(r2, 10.0f, 1e-4f)) /* LAMBDA_CRASH */ FAIL(name, "simplified map must give crash bonus only");
+    if (agg.simplified_map_execs != 1) FAIL(name, "simplified_map_execs counter wrong");
+
+    /* Afterwards a genuinely new edge hit once must still be rewarded */
+    memset(bm, 0, sizeof(bm)); bm[40] = 1;
+    float r3 = agg_compute_reward(&agg, &snap);
+    if (!floats_close(r3, 2.0f, 1e-5f)) FAIL(name, "global map was poisoned by the crash map");
+
+    PASS(name);
+    return 0;
+}
+
 int main(void)
 {
     int failures = 0;
@@ -893,10 +924,11 @@ int main(void)
     failures += test_env3_shm_harvest_and_dedup();
     failures += test_dl_energy_fuzz_count();
     failures += test_dense_reward_shaping();
+    failures += test_simplified_crash_map_ignored();
 
     if (failures == 0) {
-        printf("\n[PASS] Aggregator & Mutator unit tests succeeded. (%d/18)\n",
-               18 - failures);
+        printf("\n[PASS] Aggregator & Mutator unit tests succeeded. (%d/19)\n",
+               19 - failures);
         return 0;
     } else {
         fprintf(stderr, "\n[FAIL] %d test(s) failed.\n", failures);

@@ -156,6 +156,7 @@ typedef struct {
     uint8_t  last_hitcount_novel;             /* Queued without a new edge        */
     uint64_t shaped_reward_execs;             /* Execs with shaping reward > 0    */
     uint64_t nonzero_reward_execs;            /* Execs with total reward != 0     */
+    uint64_t simplified_map_execs;            /* Crash/timeout maps not counted   */
     uint8_t  seed_seen[AFL_BITMAP_BYTES];     /* Edges hit by current seed's mutants */
 } aggregator_t;
 

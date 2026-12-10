@@ -94,7 +94,27 @@ float agg_compute_reward(aggregator_t *agg, const afl_snapshot_t *snap)
                              ? snap->current_entry
                              : agg->prev_entry;
 
+    /* On a crashing or timed-out execution AFL++ runs simplify_trace() on the
+     * shared map before we read it: every byte becomes 0x01 (not hit) or 0x80
+     * (hit), and every all-zero word becomes 0x0101010101010101. Read as a trace
+     * it looks like ~65k new edges and marks bit 0x01 of every byte as seen for
+     * the rest of the campaign. A real trace is sparse and always has all-zero
+     * words; a simplified one never does. Skip the coverage term for such maps. */
+    uint8_t simplified_map = 0;
     if (snap && snap->trace_bits) {
+        const uint64_t *cur64 = (const uint64_t *)snap->trace_bits;
+        size_t words = (snap->bitmap_size < AFL_BITMAP_BYTES)
+                       ? snap->bitmap_size / 8
+                       : AFL_BITMAP_BYTES / 8;
+        simplified_map = (words > 0) ? 1u : 0u;
+        for (size_t i = 0; i < words; i++) {
+            if (!cur64[i]) { simplified_map = 0; break; }
+        }
+        if (simplified_map)
+            agg->simplified_map_execs++;
+    }
+
+    if (snap && snap->trace_bits && !simplified_map) {
         uint64_t *global64    = (uint64_t *)agg->global_bitmap;
         const uint64_t *cur64 = (const uint64_t *)snap->trace_bits;
         size_t words = (snap->bitmap_size < AFL_BITMAP_BYTES)
@@ -192,7 +212,7 @@ float agg_compute_reward(aggregator_t *agg, const afl_snapshot_t *snap)
     if (reward != 0.0f)
         agg->nonzero_reward_execs++;
 
-    if (snap && snap->trace_bits) {
+    if (snap && snap->trace_bits && !simplified_map) {
         size_t copy_bytes = (snap->bitmap_size < AFL_BITMAP_BYTES)
                             ? snap->bitmap_size : AFL_BITMAP_BYTES;
         memcpy(agg->prev_bitmap, snap->trace_bits, copy_bytes);

@@ -798,6 +798,13 @@ void afl_custom_deinit(mutator_state_t *data)
                                         data->agg.total_execs + 1ULL);
     }
 
+    fprintf(stderr, "[mutator] reward summary: decisions=%llu nonzero=%llu shaped=%llu "
+            "crash/timeout maps not counted=%llu\n",
+            (unsigned long long)data->agg.total_execs,
+            (unsigned long long)data->agg.nonzero_reward_execs,
+            (unsigned long long)data->agg.shaped_reward_execs,
+            (unsigned long long)data->agg.simplified_map_execs);
+
     if (data->bug_events_fp) {
         fflush(data->bug_events_fp);
         fclose(data->bug_events_fp);
