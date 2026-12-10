@@ -186,6 +186,13 @@ def run_campaign(
     return res
 
 
+def drop_checkpoints(cfg: argparse.Namespace, out_dir: str) -> None:
+    """A finished run's model checkpoints (~20 MB: DL 17 MB, PPO 3 MB) are not used by
+    the analysis; keeping them for ~100 runs would need ~2 GB of disk."""
+    if not cfg.keep_checkpoints:
+        shutil.rmtree(os.path.join(out_dir, "checkpoints"), ignore_errors=True)
+
+
 def common_daemon_args(cfg: argparse.Namespace, seed: int) -> List[str]:
     return ["--mask-coverage", "--reset-normalizer", "--fresh-optimizer",
             "--entropy-coef", str(cfg.entropy_coef), "--seed", str(seed)]
@@ -225,6 +232,7 @@ def phase_gate(cfg: argparse.Namespace, theta0: str) -> None:
         r = run_campaign(d, target, arch, "adaptive", cfg.gate_execs, cfg, checkpoint=theta0,
                          daemon_args=args, wall_cap_s=cfg.wall_cap, shaping=shaping)
         r.update(target=target, arch=arch, shaping=shaping)
+        drop_checkpoints(cfg, d)
         with open(os.path.join(d, "result.json"), "w") as fh:
             json.dump(r, fh, indent=2)
         return r
@@ -382,6 +390,7 @@ def phase_eval(cfg: argparse.Namespace, ckpts: Dict[str, str]) -> None:
         r = run_campaign(d, t, a, mode, cfg.eval_execs, cfg, checkpoint=ck, daemon_args=args,
                          wall_cap_s=cfg.wall_cap)
         r.update(kind=kind, target=t, arch=a, arm=arm, trial=trial)
+        drop_checkpoints(cfg, d)
         with open(os.path.join(d, "result.json"), "w") as fh:
             json.dump(r, fh, indent=2)
         log(f"  {kind} {t}/{a} {arm:9s} trial {trial}: rc={r['rc']} "
@@ -420,6 +429,8 @@ def main() -> None:
     ap.add_argument("--wall-cap", type=int, default=3600, help="Per-campaign wall-clock cap (s)")
     ap.add_argument("--dev-allow-host-bypasses", action="store_true")
     ap.add_argument("--keep-episodes", action="store_true", help="Keep meta-training episode data")
+    ap.add_argument("--keep-checkpoints", action="store_true",
+                    help="Keep per-run model checkpoints of gate/eval runs (~20 MB each)")
     for key, val in PROFILES["full"].items():
         ap.add_argument("--" + key.replace("_", "-"), type=type(val), default=None,
                         help=f"Override profile value (full: {val})")
