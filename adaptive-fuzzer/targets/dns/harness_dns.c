@@ -12,7 +12,7 @@
  *
  * Input layout
  *   byte 0    flags   bit0 responder path (else resolver)   bit1 AAAA query (else A)
- *   byte 1..  the DNS message (max 1024: DNS_RESOLVER_MAX_BUF_SIZE-sized mDNS packets)
+ *   byte 1..  the DNS message (truncated to DNS_RESOLVER_MAX_BUF_SIZE = 512, as in Zephyr)
  *
  * FUZZING ONLY.
  */
@@ -33,11 +33,17 @@ const char *__asan_default_options(void) { return "detect_leaks=0"; }
 #define DNS_IPV4_LEN  sizeof(struct in_addr)
 #define DNS_IPV6_LEN  sizeof(struct in6_addr)
 
-#define MSG_MAX     1024U
-#define NAME_BUF    (DNS_NAME_MAX_SIZE + 1)
+/* Buffer sizes as in Zephyr v3.7.0: messages are truncated to
+ * DNS_RESOLVER_MAX_BUF_SIZE (dns_read() in resolve.c, mdns_responder.c); the
+ * responder unpacks names into a DNS_RESOLVER_MAX_BUF_SIZE net_buf
+ * (mdns_msg_pool); the resolver copies a CNAME into a
+ * CONFIG_DNS_RESOLVER_MAX_QUERY_LEN net_buf (dns_qname_pool). */
+#define DNS_RESOLVER_MAX_BUF_SIZE        512U
+#define CONFIG_DNS_RESOLVER_MAX_QUERY_LEN 255U
+#define MSG_MAX     DNS_RESOLVER_MAX_BUF_SIZE
 
 static uint8_t msg[MSG_MAX];
-static uint8_t name_store[NAME_BUF];
+static uint8_t name_store[DNS_RESOLVER_MAX_BUF_SIZE];
 static uint8_t query_out[DNS_NAME_MAX_SIZE + DNS_MSG_HEADER_SIZE + 8];
 
 static int verbose;
@@ -94,7 +100,7 @@ static int validate_reply(struct dns_msg_t *dns_msg, bool aaaa)
     }
 
     if (items == 0 && dns_msg->response_type == DNS_RESPONSE_CNAME_NO_IP) {
-        struct net_buf cname = {.data = name_store, .len = 0, .size = sizeof(name_store)};
+        struct net_buf cname = {.data = name_store, .len = 0, .size = CONFIG_DNS_RESOLVER_MAX_QUERY_LEN};
         ret = dns_copy_qname(cname.data, &cname.len, net_buf_max_len(&cname), dns_msg,
                              dns_msg->response_position);
         if (ret < 0)
@@ -154,7 +160,7 @@ static void fuzz_dns(const uint8_t *buf, size_t len)
 
 static void fuzz_entry_fd(int fd)
 {
-    static uint8_t buf[1 + MSG_MAX];
+    static uint8_t buf[1 + 1024];
     ssize_t total = 0, r;
     while (total < (ssize_t)sizeof(buf) && (r = read(fd, buf + total, sizeof(buf) - total)) > 0)
         total += r;
