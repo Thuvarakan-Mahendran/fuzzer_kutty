@@ -45,6 +45,8 @@
 #
 # Environment:
 #   PPO_LOAD_CHECKPOINT                Checkpoint for the PPO daemon (--load-checkpoint)
+#   FUZZ_SHAPING_W_HITCOUNT/_LOCAL     Dense shaping weights (default 0.05 / 0.10; Experiment 2
+#                                      used 0.25 / 0.50)
 #   PPO_EXTRA_DAEMON_ARGS              Extra ppo_daemon.py arguments (space-separated), e.g.
 #                                      "--mask-coverage --reset-normalizer --fresh-optimizer"
 # =============================================================================
@@ -589,12 +591,14 @@ fi
     "$DEV_ALLOW_HOST_BYPASSES" "$HOST_CHECK_JSON" "$VALIDATED_BUGS_PATH" \
     "$ARCH" "$EMULATION" "$COVERAGE_SCOPE" "$REWARD_SHAPING" "${EXEC_BUDGET:-0}" \
     "${PPO_LOAD_CHECKPOINT:-}" "${PPO_EXTRA_DAEMON_ARGS:-}" "$REWARD_COV" \
-    "${DL_MIN_GRAD_STEPS:-200}" "${PPO_OBS_CLIP:-5.0}"
+    "${DL_MIN_GRAD_STEPS:-200}" "${PPO_OBS_CLIP:-5.0}" \
+    "${FUZZ_SHAPING_W_HITCOUNT:-0.05}" "${FUZZ_SHAPING_W_LOCAL:-0.10}"
 import json, sys, time
 (
     path, run_id, target, mode, rmode, san, dur, afl_bin, tgt_bin, corpus,
     max_sz, dev_bypass, host_json, val_bugs, arch, emulation, cov_scope,
-    shaping, exec_budget, ppo_ckpt, ppo_extra, reward_cov, dl_min_steps, obs_clip
+    shaping, exec_budget, ppo_ckpt, ppo_extra, reward_cov, dl_min_steps, obs_clip,
+    w_hit, w_local
 ) = sys.argv[1:]
 manifest = {
     "run_id": run_id,
@@ -608,6 +612,7 @@ manifest = {
     "coverage_scope": cov_scope,
     "reward_shaping": shaping,
     "reward_cov": reward_cov,
+    "shaping_weights": {"hitcount": float(w_hit), "local": float(w_local)} if shaping == "dense" else None,
     "dl_min_grad_steps_for_energy": int(dl_min_steps),
     "ppo_obs_clip": float(obs_clip),
     "exec_budget": int(exec_budget) or None,

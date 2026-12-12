@@ -830,6 +830,7 @@ static int test_dense_reward_shaping(void)
     static uint8_t bm[AFL_BITMAP_BYTES];
     agg_init(&agg);
     agg_set_shaping(&agg, AGG_SHAPING_DENSE);
+    agg_set_shaping_weights(&agg, SHAPING_W_HITCOUNT_EXP2, SHAPING_W_LOCAL_EXP2);
     agg_set_cov_term(&agg, AGG_COV_LINEAR);
     agg_init(&plain);
     agg_set_cov_term(&plain, AGG_COV_LINEAR);
@@ -879,7 +880,7 @@ static int test_dense_reward_shaping(void)
     memset(bm, 0, sizeof(bm)); bm[10] = 1;
     snap.queued_items = 2;
     float r6 = agg_compute_reward(&agg, &snap);
-    if (!floats_close(r6, SHAPING_W_HITCOUNT, 1e-5f)) FAIL(name, "hit-count bonus wrong");
+    if (!floats_close(r6, SHAPING_W_HITCOUNT_EXP2, 1e-5f)) FAIL(name, "hit-count bonus wrong");
     if (agg.shaped_reward_execs != 2) FAIL(name, "shaped_reward_execs counter wrong");
 
     PASS(name);
@@ -923,6 +924,32 @@ static int test_foreign_trace_not_credited(void)
     float r3 = agg_compute_reward(&agg, &snap);
     if (!floats_close(r3, 10.0f, 1e-4f)) FAIL(name, "crash on a foreign step must still be paid");
 
+    PASS(name);
+    return 0;
+}
+
+/* Default shaping weights are the reduced ones; a local-novelty step pays w_local/4 */
+static int test_default_shaping_weights(void)
+{
+    const char *name = "test_default_shaping_weights";
+    static aggregator_t agg;
+    static uint8_t bm[AFL_BITMAP_BYTES];
+    agg_init(&agg);
+    agg_set_shaping(&agg, AGG_SHAPING_DENSE);
+    if (!floats_close(agg.w_hitcount, 0.05f, 1e-6f) || !floats_close(agg.w_local, 0.10f, 1e-6f))
+        FAIL(name, "default weights wrong");
+    afl_snapshot_t snap = { .trace_bits = bm, .bitmap_size = AFL_BITMAP_BYTES,
+                            .current_entry = 0, .queued_items = 1 };
+    memset(bm, 0, sizeof(bm)); bm[1] = 1; bm[2] = 1;
+    (void)agg_compute_reward(&agg, &snap);            /* baseline + global edges */
+    snap.current_entry = 1;
+    memset(bm, 0, sizeof(bm)); bm[1] = 1;
+    (void)agg_compute_reward(&agg, &snap);            /* switch */
+    memset(bm, 0, sizeof(bm)); bm[1] = 1;
+    (void)agg_compute_reward(&agg, &snap);            /* baseline of seed 1 */
+    memset(bm, 0, sizeof(bm)); bm[1] = 1; bm[2] = 1;
+    float r = agg_compute_reward(&agg, &snap);        /* edge 2 new for seed 1 */
+    if (!floats_close(r, 0.10f / 4.0f, 1e-6f)) FAIL(name, "local bonus with default weights wrong");
     PASS(name);
     return 0;
 }
@@ -1005,6 +1032,7 @@ int main(void)
     failures += test_simplified_crash_map_ignored();
     failures += test_foreign_trace_not_credited();
     failures += test_log_coverage_term();
+    failures += test_default_shaping_weights();
 
     if (failures == 0) {
         printf("\n[PASS] Aggregator & Mutator unit tests succeeded. (%d/19)\n",

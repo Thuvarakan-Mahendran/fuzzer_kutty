@@ -586,7 +586,13 @@ mutator_state_t *afl_custom_init(afl_state_t *afl, unsigned int seed)
     const char *shaping_env = getenv("FUZZ_REWARD_SHAPING");
     if (shaping_env && strcmp(shaping_env, "dense") == 0) {
         agg_set_shaping(&state->agg, AGG_SHAPING_DENSE);
-        fprintf(stderr, "[mutator] reward shaping: dense\n");
+        const char *wh_env = getenv("FUZZ_SHAPING_W_HITCOUNT");
+        const char *wl_env = getenv("FUZZ_SHAPING_W_LOCAL");
+        agg_set_shaping_weights(&state->agg,
+                                (wh_env && wh_env[0]) ? strtof(wh_env, NULL) : SHAPING_W_HITCOUNT,
+                                (wl_env && wl_env[0]) ? strtof(wl_env, NULL) : SHAPING_W_LOCAL);
+        fprintf(stderr, "[mutator] reward shaping: dense (w_hitcount=%.3f w_local=%.3f)\n",
+                state->agg.w_hitcount, state->agg.w_local);
     } else if (shaping_env && shaping_env[0] && strcmp(shaping_env, "none") != 0) {
         fprintf(stderr,
                 "[mutator] ERROR: unsupported FUZZ_REWARD_SHAPING='%s' (expected 'none' or 'dense')\n",

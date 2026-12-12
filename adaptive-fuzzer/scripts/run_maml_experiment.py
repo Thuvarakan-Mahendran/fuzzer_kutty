@@ -118,7 +118,8 @@ def run_campaign(
     as that file appears (meta-gradient written). Returns a status dict."""
     out_dir = os.path.abspath(out_dir)
     os.makedirs(out_dir, exist_ok=True)
-    corpus = os.path.join(PROJECT_DIR, "corpus", "min_seeds", target)
+    seed_dir = {"small": "small_seeds", "min": "min_seeds"}[getattr(cfg, "seed_set", "small")]
+    corpus = os.path.join(PROJECT_DIR, "corpus", seed_dir, target)
     cmd = [
         "bash", RUN_CAMPAIGN, "--target", target, "--arch", arch, "--mode", mode,
         "--duration", str(wall_cap_s), "--exec-budget", str(exec_budget),
@@ -134,6 +135,9 @@ def run_campaign(
         env["PPO_LOAD_CHECKPOINT"] = os.path.abspath(checkpoint)
     if daemon_args:
         env["PPO_EXTRA_DAEMON_ARGS"] = daemon_args
+    if getattr(cfg, "shaping_weights", None):
+        w_hit, w_local = cfg.shaping_weights.split(",")
+        env["FUZZ_SHAPING_W_HITCOUNT"], env["FUZZ_SHAPING_W_LOCAL"] = w_hit, w_local
 
     t0 = time.monotonic()
     stopped_early = False
@@ -452,6 +456,12 @@ def main() -> None:
                     help="PPO entropy bonus for all PPO arms (default 0.003)")
     ap.add_argument("--wall-cap", type=int, default=3600, help="Per-campaign wall-clock cap (s)")
     ap.add_argument("--dev-allow-host-bypasses", action="store_true")
+    ap.add_argument("--seed-set", choices=["small", "min"], default="small",
+                    help="Initial corpus: small = one minimal valid frame per target "
+                         "(corpus/small_seeds, default); min = all-zero seeds of Experiment 2")
+    ap.add_argument("--shaping-weights", default=None, metavar="W_HIT,W_LOCAL",
+                    help="Dense shaping weights (default: the mutator's 0.05,0.10; "
+                         "Experiment 2 used 0.25,0.50)")
     ap.add_argument("--keep-episodes", action="store_true", help="Keep meta-training episode data")
     ap.add_argument("--keep-checkpoints", action="store_true",
                     help="Keep per-run model checkpoints of gate/eval runs (~20 MB each)")

@@ -42,6 +42,16 @@ void agg_init(aggregator_t *agg)
         return;
     memset(agg, 0, sizeof(aggregator_t));
     agg->reward_mode = (uint8_t)AGG_REWARD_CRASH_ONLY;
+    agg->w_hitcount  = SHAPING_W_HITCOUNT;
+    agg->w_local     = SHAPING_W_LOCAL;
+}
+
+void agg_set_shaping_weights(aggregator_t *agg, float w_hitcount, float w_local)
+{
+    if (!agg)
+        return;
+    agg->w_hitcount = (w_hitcount > 0.0f) ? w_hitcount : 0.0f;
+    agg->w_local    = (w_local    > 0.0f) ? w_local    : 0.0f;
 }
 
 void agg_set_shaping(aggregator_t *agg, agg_shaping_t shaping)
@@ -244,8 +254,8 @@ float agg_compute_reward(aggregator_t *agg, const afl_snapshot_t *snap)
     float shaped = 0.0f;
     if (agg->shaping == (uint8_t)AGG_SHAPING_DENSE) {
         uint32_t capped = (local_new < SHAPING_LOCAL_CAP) ? local_new : SHAPING_LOCAL_CAP;
-        shaped = SHAPING_W_HITCOUNT * (float)hitcount_novel
-                 + SHAPING_W_LOCAL * (float)capped / (float)SHAPING_LOCAL_CAP;
+        shaped = agg->w_hitcount * (float)hitcount_novel
+                 + agg->w_local * (float)capped / (float)SHAPING_LOCAL_CAP;
         reward += shaped;
     }
     agg->last_local_new      = local_new;

@@ -105,8 +105,14 @@ typedef enum {
     AGG_COV_LINEAR = 1
 } agg_cov_term_t;
 
-#define SHAPING_W_HITCOUNT  0.25f
-#define SHAPING_W_LOCAL     0.50f
+/* Default weights. Experiment 2 used 0.25 / 0.50; with coverage restricted to
+ * the target code a real coverage find is rare, and those weights let the
+ * shaping terms dominate the reward (3 of 4 Modbus check runs stalled).
+ * Override with FUZZ_SHAPING_W_HITCOUNT / FUZZ_SHAPING_W_LOCAL. */
+#define SHAPING_W_HITCOUNT  0.05f
+#define SHAPING_W_LOCAL     0.10f
+#define SHAPING_W_HITCOUNT_EXP2  0.25f
+#define SHAPING_W_LOCAL_EXP2     0.50f
 #define SHAPING_LOCAL_CAP   4u
 
 /* -------------------------------------------------------------------------
@@ -176,6 +182,8 @@ typedef struct {
     uint8_t  seed_baseline_pending;           /* seed_seen not yet filled for the
                                                  current parent seed            */
     uint8_t  cov_term;                        /* agg_cov_term_t                  */
+    float    w_hitcount;                      /* Shaping weight: hit-count bucket */
+    float    w_local;                         /* Shaping weight: seed-local edges */
     uint64_t foreign_trace_execs;             /* Steps whose trace was not ours  */
 } aggregator_t;
 
@@ -184,6 +192,7 @@ void agg_init(aggregator_t *agg);
 void agg_set_reward_mode(aggregator_t *agg, agg_reward_mode_t mode);
 void agg_set_shaping(aggregator_t *agg, agg_shaping_t shaping);
 void agg_set_cov_term(aggregator_t *agg, agg_cov_term_t term);
+void agg_set_shaping_weights(aggregator_t *agg, float w_hitcount, float w_local);
 
 void agg_fold_bitmap(const uint8_t *trace_bits, size_t size,
                      uint8_t out_cov[16]);
