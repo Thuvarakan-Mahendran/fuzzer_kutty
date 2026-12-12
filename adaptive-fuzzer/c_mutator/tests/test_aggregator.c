@@ -928,7 +928,7 @@ static int test_foreign_trace_not_credited(void)
     return 0;
 }
 
-/* Default shaping weights are the reduced ones; a local-novelty step pays w_local/4 */
+/* Default shaping weights are Experiment 2's; a local-novelty step pays w_local/4 */
 static int test_default_shaping_weights(void)
 {
     const char *name = "test_default_shaping_weights";
@@ -936,7 +936,7 @@ static int test_default_shaping_weights(void)
     static uint8_t bm[AFL_BITMAP_BYTES];
     agg_init(&agg);
     agg_set_shaping(&agg, AGG_SHAPING_DENSE);
-    if (!floats_close(agg.w_hitcount, 0.05f, 1e-6f) || !floats_close(agg.w_local, 0.10f, 1e-6f))
+    if (!floats_close(agg.w_hitcount, 0.25f, 1e-6f) || !floats_close(agg.w_local, 0.50f, 1e-6f))
         FAIL(name, "default weights wrong");
     afl_snapshot_t snap = { .trace_bits = bm, .bitmap_size = AFL_BITMAP_BYTES,
                             .current_entry = 0, .queued_items = 1 };
@@ -949,7 +949,7 @@ static int test_default_shaping_weights(void)
     (void)agg_compute_reward(&agg, &snap);            /* baseline of seed 1 */
     memset(bm, 0, sizeof(bm)); bm[1] = 1; bm[2] = 1;
     float r = agg_compute_reward(&agg, &snap);        /* edge 2 new for seed 1 */
-    if (!floats_close(r, 0.10f / 4.0f, 1e-6f)) FAIL(name, "local bonus with default weights wrong");
+    if (!floats_close(r, 0.50f / 4.0f, 1e-6f)) FAIL(name, "local bonus with default weights wrong");
     PASS(name);
     return 0;
 }

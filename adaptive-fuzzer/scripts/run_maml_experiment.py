@@ -460,8 +460,8 @@ def main() -> None:
                     help="Initial corpus: small = one minimal valid frame per target "
                          "(corpus/small_seeds, default); min = all-zero seeds of Experiment 2")
     ap.add_argument("--shaping-weights", default=None, metavar="W_HIT,W_LOCAL",
-                    help="Dense shaping weights (default: the mutator's 0.05,0.10; "
-                         "Experiment 2 used 0.25,0.50)")
+                    help="Dense shaping weights (default: the mutator's 0.25,0.50, "
+                         "as in Experiment 2)")
     ap.add_argument("--keep-episodes", action="store_true", help="Keep meta-training episode data")
     ap.add_argument("--keep-checkpoints", action="store_true",
                     help="Keep per-run model checkpoints of gate/eval runs (~20 MB each)")

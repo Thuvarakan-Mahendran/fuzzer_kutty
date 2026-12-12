@@ -45,8 +45,8 @@
 #
 # Environment:
 #   PPO_LOAD_CHECKPOINT                Checkpoint for the PPO daemon (--load-checkpoint)
-#   FUZZ_SHAPING_W_HITCOUNT/_LOCAL     Dense shaping weights (default 0.05 / 0.10; Experiment 2
-#                                      used 0.25 / 0.50)
+#   FUZZ_SHAPING_W_HITCOUNT/_LOCAL     Dense shaping weights (default 0.25 / 0.50, as in
+#                                      Experiment 2)
 #   PPO_EXTRA_DAEMON_ARGS              Extra ppo_daemon.py arguments (space-separated), e.g.
 #                                      "--mask-coverage --reset-normalizer --fresh-optimizer"
 # =============================================================================
@@ -592,7 +592,7 @@ fi
     "$ARCH" "$EMULATION" "$COVERAGE_SCOPE" "$REWARD_SHAPING" "${EXEC_BUDGET:-0}" \
     "${PPO_LOAD_CHECKPOINT:-}" "${PPO_EXTRA_DAEMON_ARGS:-}" "$REWARD_COV" \
     "${DL_MIN_GRAD_STEPS:-200}" "${PPO_OBS_CLIP:-5.0}" \
-    "${FUZZ_SHAPING_W_HITCOUNT:-0.05}" "${FUZZ_SHAPING_W_LOCAL:-0.10}"
+    "${FUZZ_SHAPING_W_HITCOUNT:-0.25}" "${FUZZ_SHAPING_W_LOCAL:-0.50}"
 import json, sys, time
 (
     path, run_id, target, mode, rmode, san, dur, afl_bin, tgt_bin, corpus,

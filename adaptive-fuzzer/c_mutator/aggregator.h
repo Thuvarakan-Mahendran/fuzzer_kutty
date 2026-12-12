@@ -105,12 +105,12 @@ typedef enum {
     AGG_COV_LINEAR = 1
 } agg_cov_term_t;
 
-/* Default weights. Experiment 2 used 0.25 / 0.50; with coverage restricted to
- * the target code a real coverage find is rare, and those weights let the
- * shaping terms dominate the reward (3 of 4 Modbus check runs stalled).
- * Override with FUZZ_SHAPING_W_HITCOUNT / FUZZ_SHAPING_W_LOCAL. */
-#define SHAPING_W_HITCOUNT  0.05f
-#define SHAPING_W_LOCAL     0.10f
+/* Default weights = Experiment 2 (0.25 / 0.50). A 5-trial comparison with
+ * 0.05 / 0.10 (phase 1 check, small seeds, target-only coverage) found no
+ * difference on Modbus or UART; the stalls first blamed on shaping were caused
+ * by the all-zero seed. Override with FUZZ_SHAPING_W_HITCOUNT / _LOCAL. */
+#define SHAPING_W_HITCOUNT  0.25f
+#define SHAPING_W_LOCAL     0.50f
 #define SHAPING_W_HITCOUNT_EXP2  0.25f
 #define SHAPING_W_LOCAL_EXP2     0.50f
 #define SHAPING_LOCAL_CAP   4u
