@@ -184,6 +184,48 @@ $(CMUX_RISCV): $(CMUX_SRCS) $(CMUX_HDRS) $(RANGE_BEGIN) $(RANGE_END) | $(BUILD_R
 	$(call write_coderange,$(RISCV_NM),$@)
 	@echo "[Tier B / RISC-V] Built $@"
 
+# -----------------------------------------------------------------------------
+# Upstream Zephyr v3.7.0 parsers on the shared shim (targets/zshim): the parser
+# sources are unmodified copies; see each targets/<name>/README.md.
+#   make zshim_targets         ARM + RISC-V builds of all of them
+#   make arm_http native_http  one target, one tier
+# -----------------------------------------------------------------------------
+
+ZSHIM_INC     := -Itargets/zshim/include
+ZSHIM_HDRS    := targets/zshim/include/zshim.h
+ZSHIM_TARGETS :=
+
+# $(call zshim_target,<name>,<sources>)
+define zshim_target
+ZSHIM_TARGETS += $(1)
+$(1)_SRCS := $(2)
+$(1)_DEPS := $(2) $$(ZSHIM_HDRS) $$(wildcard targets/$(1)/*.h targets/$(1)/include/*/*.h targets/$(1)/include/*/*/*.h targets/$(1)/include/*/*/*/*.h)
+$(1)_INC  := $$(ZSHIM_INC) -Itargets/$(1)/include -Itargets/$(1)
+.PHONY: native_$(1) native_$(1)_noasan arm_$(1) riscv_$(1)
+native_$(1): $$(BUILD_NATIVE)/fuzzer_$(1)_native
+$$(BUILD_NATIVE)/fuzzer_$(1)_native: $$($(1)_DEPS) | $$(BUILD_NATIVE)
+	AFL_CC=$$(REAL_CLANG) $$(AFL_WRAPPER) --afl-llvm $$(NATIVE_CFLAGS) $$($(1)_INC) $$($(1)_SRCS) -o $$@
+native_$(1)_noasan: $$(BUILD_NATIVE)/fuzzer_$(1)_native_noasan
+$$(BUILD_NATIVE)/fuzzer_$(1)_native_noasan: $$($(1)_DEPS) | $$(BUILD_NATIVE)
+	AFL_CC=$$(REAL_CLANG) $$(AFL_WRAPPER) --afl-llvm $$(NATIVE_NOASAN_CFLAGS) $$($(1)_INC) $$($(1)_SRCS) -o $$@
+arm_$(1): $$(BUILD_ARM)/fuzzer_$(1)_arm
+$$(BUILD_ARM)/fuzzer_$(1)_arm: $$($(1)_DEPS) $$(RANGE_BEGIN) $$(RANGE_END) | $$(BUILD_ARM)
+	$$(ARM_CC) $$(CROSS_CFLAGS) $$($(1)_INC) $$(RANGE_BEGIN) $$($(1)_SRCS) $$(RANGE_END) -o $$@
+	$$(call write_coderange,$$(ARM_NM),$$@)
+riscv_$(1): $$(BUILD_RISCV)/fuzzer_$(1)_riscv
+$$(BUILD_RISCV)/fuzzer_$(1)_riscv: $$($(1)_DEPS) $$(RANGE_BEGIN) $$(RANGE_END) | $$(BUILD_RISCV)
+	$$(RISCV_CC) $$(CROSS_CFLAGS) $$($(1)_INC) $$(RANGE_BEGIN) $$($(1)_SRCS) $$(RANGE_END) -o $$@
+	$$(call write_coderange,$$(RISCV_NM),$$@)
+endef
+
+$(eval $(call zshim_target,http,targets/http/http_parser.c targets/http/http_parser_url.c targets/http/harness_http.c))
+$(eval $(call zshim_target,json,targets/json/json.c targets/json/harness_json.c))
+$(eval $(call zshim_target,coap,targets/coap/coap.c targets/coap/coap_link_format.c targets/coap/harness_coap.c))
+$(eval $(call zshim_target,dns,targets/dns/dns_pack.c targets/dns/harness_dns.c))
+
+.PHONY: zshim_targets
+zshim_targets: $(foreach t,$(ZSHIM_TARGETS),arm_$(t) riscv_$(t))
+
 .PHONY: all
 all: native arm riscv
 	@echo "[all] All tiers built."

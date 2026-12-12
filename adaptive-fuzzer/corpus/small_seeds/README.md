@@ -20,3 +20,12 @@ almost all reachable code, leaving nothing to learn.
 
 Each seed reaches the parser and one handler; other function codes, events
 and frame types are one or a few mutations away.
+
+## Upstream-parser targets (zshim)
+
+| Target | Seed | Bytes |
+|---|---|---|
+| http | `GET /a?b=1 HTTP/1.1` with one Host header | 34 |
+| json | config object with a device, an interval and one sensor | 64 |
+| coap | one CON GET /sensors/temp | 19 |
+| dns | reply to an A query for www.example.com with one address | 50 |

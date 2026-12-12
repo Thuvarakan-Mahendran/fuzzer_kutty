@@ -16,7 +16,7 @@
 #   ./scripts/run_campaign.sh [options] [<target> [duration_sec] [out_dir]]
 #
 # Options:
-#   --target TARGET                    base64|md5sum|uniq|who|modbus|uart|cmux
+#   --target TARGET                    base64|md5sum|uniq|who|modbus|uart|cmux|http|json|coap|dns
 #   --duration SECONDS                 Campaign timeout for afl-fuzz -V (default: 43200)
 #   --out-dir PATH                     Campaign output directory
 #   --mode MODE                        adaptive|bandit|random|stock_afl (default: adaptive).
@@ -211,9 +211,9 @@ case "$ARCH" in
 esac
 if [[ "$ARCH" != "native" ]]; then
     case "$TARGET" in
-        modbus|uart|cmux) ;;
+        modbus|uart|cmux|http|json|coap|dns) ;;
         *)
-            echo "[ERROR] --arch $ARCH is only supported for modbus/uart/cmux (got target '$TARGET')" >&2
+            echo "[ERROR] --arch $ARCH is only supported for modbus/uart/cmux/http/json/coap/dns (got target '$TARGET')" >&2
             exit 2
             ;;
     esac
@@ -299,8 +299,22 @@ case "$TARGET" in
         EXTRA_ARGS="@@"
         DEFAULT_MAX_SIZE=1026   # 2 header bytes + 1024-byte modem stream
         ;;
+    http|json|coap|dns)
+        # Upstream Zephyr v3.7.0 parsers on the shared shim (see targets/<name>/README.md)
+        if [[ "$SANITIZER" == "none" ]]; then
+            BINARY="${PROJECT_DIR}/build/native/fuzzer_${TARGET}_native_noasan"
+        else
+            BINARY="${PROJECT_DIR}/build/native/fuzzer_${TARGET}_native"
+        fi
+        CORPUS="${PROJECT_DIR}/corpus/small_seeds/${TARGET}"
+        EXTRA_ARGS="@@"
+        case "$TARGET" in
+            http) DEFAULT_MAX_SIZE=2050 ;;   # 2 header bytes + 2048-byte stream
+            *)    DEFAULT_MAX_SIZE=1024 ;;
+        esac
+        ;;
     *)
-        echo "[ERROR] Unknown target '$TARGET' (supported: base64, md5sum, uniq, who, modbus, uart, cmux)" >&2
+        echo "[ERROR] Unknown target '$TARGET' (supported: base64, md5sum, uniq, who, modbus, uart, cmux, http, json, coap, dns)" >&2
         exit 1
         ;;
 esac
