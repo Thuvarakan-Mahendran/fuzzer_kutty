@@ -50,6 +50,16 @@ void agg_set_shaping(aggregator_t *agg, agg_shaping_t shaping)
         return;
     agg->shaping = (shaping == AGG_SHAPING_DENSE) ? (uint8_t)AGG_SHAPING_DENSE
                                                   : (uint8_t)AGG_SHAPING_NONE;
+    /* The first parent seed also needs a baseline before local novelty counts */
+    agg->seed_baseline_pending = (agg->shaping == (uint8_t)AGG_SHAPING_DENSE) ? 1u : 0u;
+}
+
+void agg_set_cov_term(aggregator_t *agg, agg_cov_term_t term)
+{
+    if (!agg)
+        return;
+    agg->cov_term = (term == AGG_COV_LINEAR) ? (uint8_t)AGG_COV_LINEAR
+                                             : (uint8_t)AGG_COV_LOG;
 }
 
 void agg_set_reward_mode(aggregator_t *agg, agg_reward_mode_t mode)
@@ -114,7 +124,22 @@ float agg_compute_reward(aggregator_t *agg, const afl_snapshot_t *snap)
             agg->simplified_map_execs++;
     }
 
-    if (snap && snap->trace_bits && !simplified_map) {
+    /* The map was produced by AFL++'s own executions of the next seed (trim or
+     * calibration), not by our mutant: crediting it would reward the previous
+     * operator for edges it did not reach. Crash and queue counters are still
+     * attributable (trim and calibration never save crashes or queue inputs). */
+    uint8_t foreign = (snap && snap->trace_foreign) ? 1u : 0u;
+    if (foreign)
+        agg->foreign_trace_execs++;
+
+    /* Seed-local novelty is measured against the edges of the current parent
+     * seed's earlier mutants. Right after a seed switch that set is empty, and
+     * counting every edge as locally new paid +0.5 to the first mutant of each
+     * seed whatever it did. The first trace of a new parent only fills the set. */
+    uint8_t count_local = (agg->shaping == (uint8_t)AGG_SHAPING_DENSE &&
+                           !foreign && !agg->seed_baseline_pending) ? 1u : 0u;
+
+    if (snap && snap->trace_bits && !simplified_map && !foreign) {
         uint64_t *global64    = (uint64_t *)agg->global_bitmap;
         const uint64_t *cur64 = (const uint64_t *)snap->trace_bits;
         size_t words = (snap->bitmap_size < AFL_BITMAP_BYTES)
@@ -128,7 +153,7 @@ float agg_compute_reward(aggregator_t *agg, const afl_snapshot_t *snap)
 
             uint64_t novel = cur_word & (~global64[i]);
 
-            if (agg->shaping == (uint8_t)AGG_SHAPING_DENSE) {
+            if (count_local) {
                 /* Seed-local novelty, per edge (byte), excluding globally new edges */
                 const uint8_t *cb = (const uint8_t *)&cur64[i];
                 const uint8_t *gb = (const uint8_t *)&global64[i];
@@ -176,15 +201,33 @@ float agg_compute_reward(aggregator_t *agg, const afl_snapshot_t *snap)
         agg->seed_execs       = 0;
         agg->seed_novel_execs = 0;
         /* The next executions mutate a different parent: restart local novelty */
-        if (agg->shaping == (uint8_t)AGG_SHAPING_DENSE)
+        if (agg->shaping == (uint8_t)AGG_SHAPING_DENSE) {
             memset(agg->seed_seen, 0, sizeof(agg->seed_seen));
+            agg->seed_baseline_pending = 1u;
+        }
+    }
+
+    /* Fill the new parent's baseline from the first usable trace: a foreign
+     * trace at the switch is AFL++ running the new seed itself (the best
+     * baseline); otherwise the first mutant of the new seed. */
+    if (agg->shaping == (uint8_t)AGG_SHAPING_DENSE && agg->seed_baseline_pending &&
+        snap && snap->trace_bits && !simplified_map &&
+        (foreign || !entry_changed)) {
+        size_t n = (snap->bitmap_size < AFL_BITMAP_BYTES)
+                   ? snap->bitmap_size : AFL_BITMAP_BYTES;
+        for (size_t i = 0; i < n; i++)
+            if (snap->trace_bits[i])
+                agg->seed_seen[i] = 1;
+        agg->seed_baseline_pending = 0u;
     }
 
 #if REWARD_USE_TIME_DECAY
     float norm_cov = (float)delta_cov
                      / logf((float)(M_E + (double)agg->total_execs));
 #else
-    float norm_cov = (float)delta_cov;
+    float norm_cov = (agg->cov_term == (uint8_t)AGG_COV_LINEAR)
+                     ? (float)delta_cov
+                     : log2f(1.0f + (float)delta_cov);
 #endif
 
     /* ENV-3 Step 6: Award at most one +10.0 fault bonus per execution.
@@ -212,7 +255,7 @@ float agg_compute_reward(aggregator_t *agg, const afl_snapshot_t *snap)
     if (reward != 0.0f)
         agg->nonzero_reward_execs++;
 
-    if (snap && snap->trace_bits && !simplified_map) {
+    if (snap && snap->trace_bits && !simplified_map && !foreign) {
         size_t copy_bytes = (snap->bitmap_size < AFL_BITMAP_BYTES)
                             ? snap->bitmap_size : AFL_BITMAP_BYTES;
         memcpy(agg->prev_bitmap, snap->trace_bits, copy_bytes);

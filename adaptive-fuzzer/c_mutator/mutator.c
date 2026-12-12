@@ -376,6 +376,55 @@ static float update_dl_energy_scale(mutator_state_t *state, float q_val)
     return state->last_energy_scale;
 }
 
+/* Mark a queue entry as fuzzed; returns 1 if this is its first visit. */
+static uint8_t mark_seed_visited(mutator_state_t *state, uint32_t entry)
+{
+    if (entry >= state->visited_cap) {
+        size_t cap = state->visited_cap ? state->visited_cap : 1024;
+        while (cap <= entry)
+            cap *= 2;
+        uint8_t *grown = (uint8_t *)realloc(state->visited_seeds, cap);
+        if (!grown)
+            return 0;
+        memset(grown + state->visited_cap, 0, cap - state->visited_cap);
+        state->visited_seeds = grown;
+        state->visited_cap   = cap;
+    }
+    uint8_t first = state->visited_seeds[entry] ? 0u : 1u;
+    state->visited_seeds[entry] = 1u;
+    return first;
+}
+
+/*
+ * Did AFL++ run executions of its own after our last mutant, so that
+ * trace_bits no longer holds the mutant's trace? Between two seeds AFL++
+ * trims the next seed on its first visit and re-calibrates it if calibration
+ * failed. Our mutant accounts for one execution, plus calibration runs of the
+ * same input when it was queued (whose trace is still the mutant's). Extra
+ * executions at a seed switch therefore mean a foreign trace, unless they
+ * are explained by our mutant being queued and the new seed needing no trim.
+ */
+static uint8_t trace_is_foreign(mutator_state_t *state, const afl_snapshot_t *snap)
+{
+    if (!state->afl)
+        return 0;
+    uint8_t first_visit = mark_seed_visited(state, snap->current_entry);
+    if (!state->has_pending_action || state->agg.total_execs == 0 ||
+        snap->current_entry == state->agg.prev_entry)
+        return 0;
+
+    uint64_t extra = state->afl->fsrv.total_execs - state->execs_at_last_mutant;
+    if (extra <= 1)
+        return 0;
+
+    uint8_t mutant_queued = (snap->queued_items > state->agg.prev_queued) ? 1u : 0u;
+    uint8_t trim_possible = (first_visit && !state->afl->disable_trim) ? 1u : 0u;
+    uint8_t recal = (state->afl->queue_cur && state->afl->queue_cur->cal_failed) ? 1u : 0u;
+    if (mutant_queued && !trim_possible && !recal)
+        return 0;
+    return 1;
+}
+
 static uint16_t select_next_action(mutator_state_t *state)
 {
     afl_snapshot_t snap;
@@ -393,6 +442,7 @@ static uint16_t select_next_action(mutator_state_t *state)
         snap.cycles_wo_finds  = state->afl->cycles_wo_finds;
         snap.cur_seed_len     = state->afl->queue_cur ? state->afl->queue_cur->len : 0u;
         snap.cur_seed_exec_us = state->afl->queue_cur ? state->afl->queue_cur->exec_us : 0ULL;
+        snap.trace_foreign    = trace_is_foreign(state, &snap);
     }
 
     /* Harvest shared-memory LAVA bug activations for the completed pending execution */
@@ -516,6 +566,21 @@ mutator_state_t *afl_custom_init(afl_state_t *afl, unsigned int seed)
         free(state);
         return NULL;
     }
+
+    /* Coverage term: log2(1 + d_cov) by default, original linear d_cov on request */
+    const char *cov_env = getenv("FUZZ_REWARD_COV");
+    if (cov_env && strcmp(cov_env, "linear") == 0) {
+        agg_set_cov_term(&state->agg, AGG_COV_LINEAR);
+    } else if (cov_env && cov_env[0] && strcmp(cov_env, "log") != 0) {
+        fprintf(stderr,
+                "[mutator] ERROR: unsupported FUZZ_REWARD_COV='%s' (expected 'log' or 'linear')\n",
+                cov_env);
+        free(state->out_buf);
+        free(state);
+        return NULL;
+    }
+    fprintf(stderr, "[mutator] coverage reward term: %s\n",
+            state->agg.cov_term == (uint8_t)AGG_COV_LINEAR ? "linear" : "log2(1+d)");
 
     /* Meta-learning extension: opt-in dense reward shaping (see aggregator.h) */
     const char *shaping_env = getenv("FUZZ_REWARD_SHAPING");
@@ -764,6 +829,7 @@ size_t afl_custom_fuzz(mutator_state_t *data, uint8_t *buf, size_t buf_size,
     uint16_t chosen_op       = select_next_action(data);
     data->last_action        = chosen_op;
     data->has_pending_action = 1u;
+    data->execs_at_last_mutant = data->afl ? data->afl->fsrv.total_execs : 0ULL;
 
     size_t mutated_len = mutate_apply(chosen_op,
                                       data->out_buf, buf_size,
@@ -799,11 +865,12 @@ void afl_custom_deinit(mutator_state_t *data)
     }
 
     fprintf(stderr, "[mutator] reward summary: decisions=%llu nonzero=%llu shaped=%llu "
-            "crash/timeout maps not counted=%llu\n",
+            "crash/timeout maps not counted=%llu foreign traces not counted=%llu\n",
             (unsigned long long)data->agg.total_execs,
             (unsigned long long)data->agg.nonzero_reward_execs,
             (unsigned long long)data->agg.shaped_reward_execs,
-            (unsigned long long)data->agg.simplified_map_execs);
+            (unsigned long long)data->agg.simplified_map_execs,
+            (unsigned long long)data->agg.foreign_trace_execs);
 
     if (data->bug_events_fp) {
         fflush(data->bug_events_fp);
@@ -821,6 +888,7 @@ void afl_custom_deinit(mutator_state_t *data)
 
     free(data->valid_bug_bits);
     free(data->seen_bug_bits);
+    free(data->visited_seeds);
 
     if (data->ipc)
         ipc_client_close(data->ipc);

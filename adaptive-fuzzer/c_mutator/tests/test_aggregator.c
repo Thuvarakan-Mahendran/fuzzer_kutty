@@ -830,10 +830,17 @@ static int test_dense_reward_shaping(void)
     static uint8_t bm[AFL_BITMAP_BYTES];
     agg_init(&agg);
     agg_set_shaping(&agg, AGG_SHAPING_DENSE);
+    agg_set_cov_term(&agg, AGG_COV_LINEAR);
     agg_init(&plain);
+    agg_set_cov_term(&plain, AGG_COV_LINEAR);
 
     afl_snapshot_t snap = { .trace_bits = bm, .bitmap_size = AFL_BITMAP_BYTES,
                             .current_entry = 0, .queued_items = 1 };
+
+    /* 0: first trace of the first parent only fills its baseline */
+    memset(bm, 0, sizeof(bm)); bm[5] = 1;
+    (void)agg_compute_reward(&agg, &snap);
+    (void)agg_compute_reward(&plain, &snap);
 
     /* 1: two globally new edges -> base reward only (2 bits + novelty 1) */
     memset(bm, 0, sizeof(bm)); bm[10] = 1; bm[20] = 1;
@@ -853,19 +860,90 @@ static int test_dense_reward_shaping(void)
     (void)agg_compute_reward(&plain, &snap);
     if (!floats_close(r3, 0.0f, 1e-6f)) FAIL(name, "seed change step must give 0");
 
-    /* 4: new seed reaches two known edges -> local bonus 0.5 * 2/4 */
+    /* 4: first mutant of the new seed on a fully known path: it only sets the
+     *    new parent's baseline and must not be paid (formerly +0.5 / +0.25) */
     memset(bm, 0, sizeof(bm)); bm[10] = 1; bm[20] = 1;
     float r4 = agg_compute_reward(&agg, &snap);
     float p4 = agg_compute_reward(&plain, &snap);
-    if (!floats_close(r4, 0.25f, 1e-5f)) FAIL(name, "seed-local novelty bonus wrong");
+    if (!floats_close(r4, 0.0f, 1e-6f)) FAIL(name, "first mutant of a new seed must not get the local bonus");
     if (!floats_close(p4, 0.0f, 1e-6f)) FAIL(name, "shaping must be off by default");
 
-    /* 5: AFL++ queued the input without a new edge -> hit-count bonus */
+    /* 5: a later mutant reaching an edge known globally but new for this
+     *    parent -> local bonus 0.5 * 1/4 */
+    /* edge 5 is globally known (step 0) but new for seed 1 */
+    memset(bm, 0, sizeof(bm)); bm[5] = 1; bm[10] = 1; bm[20] = 1;
+    float r5 = agg_compute_reward(&agg, &snap);
+    if (!floats_close(r5, 0.5f * 1.0f / 4.0f, 1e-5f)) FAIL(name, "seed-local novelty bonus wrong");
+
+    /* 6: AFL++ queued the input without a new edge -> hit-count bonus */
     memset(bm, 0, sizeof(bm)); bm[10] = 1;
     snap.queued_items = 2;
-    float r5 = agg_compute_reward(&agg, &snap);
-    if (!floats_close(r5, SHAPING_W_HITCOUNT, 1e-5f)) FAIL(name, "hit-count bonus wrong");
+    float r6 = agg_compute_reward(&agg, &snap);
+    if (!floats_close(r6, SHAPING_W_HITCOUNT, 1e-5f)) FAIL(name, "hit-count bonus wrong");
     if (agg.shaped_reward_execs != 2) FAIL(name, "shaped_reward_execs counter wrong");
+
+    PASS(name);
+    return 0;
+}
+
+/* A trace produced by AFL++ itself (trim/calibration of the next seed) must
+ * not be credited to our operator, must not enter the global map, and serves
+ * as the new parent's local-novelty baseline. Crashes are still credited. */
+static int test_foreign_trace_not_credited(void)
+{
+    const char *name = "test_foreign_trace_not_credited";
+    static aggregator_t agg;
+    static uint8_t bm[AFL_BITMAP_BYTES];
+    agg_init(&agg);
+    agg_set_shaping(&agg, AGG_SHAPING_DENSE);
+    afl_snapshot_t snap = { .trace_bits = bm, .bitmap_size = AFL_BITMAP_BYTES,
+                            .current_entry = 0, .queued_items = 1 };
+
+    memset(bm, 0, sizeof(bm)); bm[1] = 1;
+    (void)agg_compute_reward(&agg, &snap);           /* baseline of seed 0 */
+
+    /* Seed switch with a foreign trace containing edges 1, 50, 60 */
+    snap.current_entry = 1; snap.trace_foreign = 1;
+    memset(bm, 0, sizeof(bm)); bm[1] = 1; bm[50] = 1; bm[60] = 1;
+    float r1 = agg_compute_reward(&agg, &snap);
+    if (!floats_close(r1, 0.0f, 1e-6f)) FAIL(name, "foreign trace must earn nothing");
+    if (agg.foreign_trace_execs != 1) FAIL(name, "foreign_trace_execs counter wrong");
+    if (agg.global_bitmap[50]) FAIL(name, "foreign trace must not enter the global map");
+
+    /* Our first mutant of seed 1 reaches edge 50 for real: globally new */
+    snap.trace_foreign = 0;
+    memset(bm, 0, sizeof(bm)); bm[1] = 1; bm[50] = 1;
+    float r2 = agg_compute_reward(&agg, &snap);
+    if (!floats_close(r2, 2.0f, 1e-5f)) FAIL(name, "edge seen only in a foreign trace must stay creditable");
+
+    /* Baseline came from the foreign trace: edge 60 is not locally new,
+     * and a crash on a foreign step is still paid */
+    snap.current_entry = 2; snap.trace_foreign = 1; snap.saved_crashes = 1;
+    memset(bm, 0, sizeof(bm)); bm[60] = 1;
+    float r3 = agg_compute_reward(&agg, &snap);
+    if (!floats_close(r3, 10.0f, 1e-4f)) FAIL(name, "crash on a foreign step must still be paid");
+
+    PASS(name);
+    return 0;
+}
+
+/* The default coverage term is log2(1 + d_cov); linear is the original */
+static int test_log_coverage_term(void)
+{
+    const char *name = "test_log_coverage_term";
+    static aggregator_t lg, ln;
+    static uint8_t bm[AFL_BITMAP_BYTES];
+    agg_init(&lg);
+    agg_init(&ln);
+    agg_set_cov_term(&ln, AGG_COV_LINEAR);
+    afl_snapshot_t snap = { .trace_bits = bm, .bitmap_size = AFL_BITMAP_BYTES };
+
+    memset(bm, 0, sizeof(bm));
+    for (int i = 0; i < 100; i++) bm[i * 7] = 1;
+    float a = agg_compute_reward(&lg, &snap);
+    float b = agg_compute_reward(&ln, &snap);
+    if (!floats_close(a, log2f(101.0f) + 1.0f, 1e-4f)) FAIL(name, "log term wrong");
+    if (!floats_close(b, 101.0f, 1e-4f)) FAIL(name, "linear term wrong");
 
     PASS(name);
     return 0;
@@ -925,6 +1003,8 @@ int main(void)
     failures += test_dl_energy_fuzz_count();
     failures += test_dense_reward_shaping();
     failures += test_simplified_crash_map_ignored();
+    failures += test_foreign_trace_not_credited();
+    failures += test_log_coverage_term();
 
     if (failures == 0) {
         printf("\n[PASS] Aggregator & Mutator unit tests succeeded. (%d/19)\n",

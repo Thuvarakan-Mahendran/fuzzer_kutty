@@ -93,6 +93,18 @@ typedef enum {
     AGG_SHAPING_DENSE = 1
 } agg_shaping_t;
 
+/*
+ * Coverage term of the reward. AGG_COV_LINEAR is the original R = d_cov term:
+ * one input reaching 60 new edges outweighs six crashes, and the reward has a
+ * heavy tail that destabilises the critic. AGG_COV_LOG uses log2(1 + d_cov),
+ * so one new edge still earns 1.0 but 100 new edges earn 6.66, below the
+ * crash bonus. Selected with FUZZ_REWARD_COV=log|linear (default log).
+ */
+typedef enum {
+    AGG_COV_LOG    = 0,
+    AGG_COV_LINEAR = 1
+} agg_cov_term_t;
+
 #define SHAPING_W_HITCOUNT  0.25f
 #define SHAPING_W_LOCAL     0.50f
 #define SHAPING_LOCAL_CAP   4u
@@ -111,6 +123,9 @@ typedef struct {
     uint32_t       cur_seed_len;    /* queue_cur->len in bytes (0 if unavail.)  */
     uint64_t       cur_seed_exec_us;/* queue_cur->exec_us in us (0 if unavail.) */
     uint8_t        found_new_bug;   /* 1 if execution discovered a new bug ID   */
+    uint8_t        trace_foreign;   /* 1 if AFL++ ran its own executions (trim,
+                                       calibration of the next seed) after our
+                                       mutant: trace_bits is not our mutant's  */
 } afl_snapshot_t;
 
 /* -------------------------------------------------------------------------
@@ -158,12 +173,17 @@ typedef struct {
     uint64_t nonzero_reward_execs;            /* Execs with total reward != 0     */
     uint64_t simplified_map_execs;            /* Crash/timeout maps not counted   */
     uint8_t  seed_seen[AFL_BITMAP_BYTES];     /* Edges hit by current seed's mutants */
+    uint8_t  seed_baseline_pending;           /* seed_seen not yet filled for the
+                                                 current parent seed            */
+    uint8_t  cov_term;                        /* agg_cov_term_t                  */
+    uint64_t foreign_trace_execs;             /* Steps whose trace was not ours  */
 } aggregator_t;
 
 void agg_init(aggregator_t *agg);
 
 void agg_set_reward_mode(aggregator_t *agg, agg_reward_mode_t mode);
 void agg_set_shaping(aggregator_t *agg, agg_shaping_t shaping);
+void agg_set_cov_term(aggregator_t *agg, agg_cov_term_t term);
 
 void agg_fold_bitmap(const uint8_t *trace_bits, size_t size,
                      uint8_t out_cov[16]);

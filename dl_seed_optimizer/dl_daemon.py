@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 from collections import OrderedDict
 import logging
+import math
 import os
 import signal
 import socket
@@ -261,6 +262,11 @@ class DLDaemon:
             self.q_cache.clear()
         logger.debug("Target network synced: cleared Q-value cache.")
 
+    def model_ready(self) -> bool:
+        """True once the Q-network has trained enough to be trusted with energy."""
+        need = int(getattr(self.config, "MIN_GRAD_STEPS_FOR_ENERGY", 0))
+        return self.trainer.gradient_steps >= need
+
     def should_accept(self, q_value: float) -> int:
         """Determine whether to accept or skip a seed based on Q-ranking / exploration.
 
@@ -271,6 +277,8 @@ class DLDaemon:
         When config.USE_CONTINUOUS_ENERGY is False (DL-5 Option B fallback), smooth
         probabilistic gating is applied with a guaranteed exploration floor (P_min = 0.20).
         """
+        if not math.isfinite(q_value):
+            return 1
         with self.ranking_lock:
             self.recent_q_values.append(q_value)
             if len(self.recent_q_values) > 500:
@@ -313,6 +321,8 @@ class DLDaemon:
         Maps predicted expected yield Q(S) to an energy multiplier in [0.2, 4.0]
         based on running z-score statistics over recent candidate seeds.
         """
+        if not math.isfinite(q_value):
+            return 1.0
         with self.ranking_lock:
             if len(self.recent_q_values) < 10:
                 return 1.0
@@ -469,6 +479,9 @@ class DLDaemon:
 
                     # Inference scoring & continuous energy telemetry
                     q_val = self.score_trace(seed_id, edges)
+                    if not self.model_ready():
+                        # Untrained network: neutral energy (NaN -> 1.0x in the mutator)
+                        q_val = float("nan")
                     verdict = self.should_accept(q_val)
                     energy_scale = self.compute_energy_scale(q_val)
                     logger.debug(

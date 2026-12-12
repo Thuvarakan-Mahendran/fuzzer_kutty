@@ -120,6 +120,13 @@ class DLConfig:
     compute_energy_scale() in [0.2, 4.0]. When False, probabilistic acceptance
     (DL-5 Option B) is used with a guaranteed minimum exploration floor."""
 
+    MIN_GRAD_STEPS_FOR_ENERGY: int = int(os.environ.get("DL_MIN_GRAD_STEPS", "200"))
+    """Gradient steps the Q-network must have taken (in this run or in a loaded
+    checkpoint) before its scores may change mutation energy. Until then the
+    daemon answers with q_value = NaN, which the mutator maps to a neutral
+    1.0x energy instead of z-scoring the output of an untrained network into
+    0.2x-4.0x. Set DL_MIN_GRAD_STEPS=0 for the original behaviour."""
+
     ACCEPT_PERCENTILE: float = 50.0
     """Seeds with Q-value above this percentile of all cached Q-values
     are accepted (accept=1) when thresholding/probabilistic mode is used.

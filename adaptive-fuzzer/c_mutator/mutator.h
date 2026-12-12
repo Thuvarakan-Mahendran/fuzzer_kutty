@@ -62,6 +62,12 @@ typedef struct {
     float          dl_q_ring[DL_ENERGY_RING_CAP];
     uint32_t       dl_q_count;
     uint32_t       dl_q_pos;
+    /* Seed-boundary attribution: AFL++ execution counter when our last mutant
+     * was handed out, and which queue entries have been fuzzed before (their
+     * first fuzz_one starts with AFL++ trimming them). */
+    uint64_t       execs_at_last_mutant;
+    uint8_t       *visited_seeds;
+    size_t         visited_cap;
     float          last_energy_scale;  /* Active DL energy multiplier in [0.2, 4.0]        */
 
     /* ENV-3: Shared-memory LAVA bug-event channel, oracle & deduplication */

@@ -55,9 +55,26 @@
 #define LOG_MODULE_REGISTER(name, level)   /* no-op */
 #define LOG_MODULE_DECLARE(name, level)    /* no-op */
 
+/* Logging is compiled out unless ZEPHYR_LOG_VERBOSE=1: printing every warning
+ * cost time on each execution and, under QEMU, every distinct printf format
+ * path counted as new coverage of the C library. The if (0) keeps the format
+ * arguments type-checked. */
+#if defined(ZEPHYR_LOG_VERBOSE) && ZEPHYR_LOG_VERBOSE
 #define LOG_ERR(...) do { printf("[LOG_ERR] "); printf(__VA_ARGS__); printf("\n"); } while (0)
 #define LOG_WRN(...) do { printf("[LOG_WRN] "); printf(__VA_ARGS__); printf("\n"); } while (0)
 #define LOG_INF(...) do { printf("[LOG_INF] "); printf(__VA_ARGS__); printf("\n"); } while (0)
+#else
+#define LOG_ERR(...) do { if (0) printf(__VA_ARGS__); } while (0)
+#define LOG_WRN(...) do { if (0) printf(__VA_ARGS__); } while (0)
+#define LOG_INF(...) do { if (0) printf(__VA_ARGS__); } while (0)
+#endif
+
+/* PLANTED_FAULTS=1 restores the fault checks that were added to the harnesses
+ * to reproduce the crash signals of Table III of the base paper. They are not
+ * part of Zephyr, fire on most malformed inputs, and are off by default. */
+#ifndef PLANTED_FAULTS
+#define PLANTED_FAULTS 0
+#endif
 #define LOG_DBG(...) do { } while (0)
 
 /* LOG_HEXDUMP_DBG – silenced in fuzzing builds */

@@ -128,6 +128,19 @@ class TestDLDaemonCore:
         fast_daemon.trainer.epsilon = 1.0
         assert fast_daemon.should_accept(-1000.0) == 1
 
+    def test_untrained_model_gives_neutral_energy(self, fast_daemon):
+        """Until MIN_GRAD_STEPS_FOR_ENERGY gradient steps, scores are NaN -> energy 1.0."""
+        fast_daemon.config.MIN_GRAD_STEPS_FOR_ENERGY = 200
+        fast_daemon.trainer.gradient_steps = 0
+        assert not fast_daemon.model_ready()
+        nan = float("nan")
+        n_before = len(fast_daemon.recent_q_values)
+        assert fast_daemon.should_accept(nan) == 1
+        assert fast_daemon.compute_energy_scale(nan) == 1.0
+        assert len(fast_daemon.recent_q_values) == n_before  # NaN never enters the ranking
+        fast_daemon.trainer.gradient_steps = 200
+        assert fast_daemon.model_ready()
+
     def test_compute_energy_scale(self, fast_daemon):
         """Verify continuous mutation energy scaling factor computation (DL-4)."""
         # When fewer than 10 samples, returns default 1.0

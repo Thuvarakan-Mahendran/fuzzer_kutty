@@ -117,7 +117,18 @@ $(UART_NATIVE_NOASAN): $(UART_SRCS) $(UART_HDRS) | $(BUILD_NATIVE)
 ARM_CC         := arm-linux-gnueabihf-gcc
 RISCV_CC       := riscv64-linux-gnu-gcc
 CROSS_CFLAGS   := -O2 -static -g -Wall -Wextra \
-                  -Wno-unused-parameter -Wno-unused-function
+                  -Wno-unused-parameter -Wno-unused-function \
+                  -fno-reorder-functions -fno-reorder-blocks-and-partition
+
+# Target-only coverage under QEMU: the marker objects bracket the target code
+# (see targets/common/fuzz_range_begin.c) and every cross build writes
+# <binary>.coderange = "<start> <end>", read by scripts/run_campaign.sh.
+RANGE_BEGIN    := targets/common/fuzz_range_begin.c
+RANGE_END      := targets/common/fuzz_range_end.c
+ARM_NM         := arm-linux-gnueabihf-nm
+RISCV_NM       := riscv64-linux-gnu-nm
+# $(call write_coderange,<nm>,<binary>)
+write_coderange = $(1) $(2) | awk '$$3=="__fuzz_target_code_begin"{b=$$1} $$3=="__fuzz_target_code_end"{e=$$1} END{if(b==""||e==""){exit 1}; print "0x" b, "0x" e}' > $(2).coderange
 
 MODBUS_ARM     := $(BUILD_ARM)/fuzzer_modbus_arm
 UART_ARM       := $(BUILD_ARM)/fuzzer_uart_arm
@@ -132,30 +143,35 @@ CMUX_RISCV     := $(BUILD_RISCV)/fuzzer_cmux_riscv
 arm: arm_modbus arm_uart arm_cmux
 
 arm_modbus: $(MODBUS_ARM)
-$(MODBUS_ARM): $(MODBUS_SRCS) $(MODBUS_HDRS) | $(BUILD_ARM)
-	$(ARM_CC) $(CROSS_CFLAGS) $(MODBUS_INC) $(MODBUS_SRCS) -o $@
+$(MODBUS_ARM): $(MODBUS_SRCS) $(MODBUS_HDRS) $(RANGE_BEGIN) $(RANGE_END) | $(BUILD_ARM)
+	$(ARM_CC) $(CROSS_CFLAGS) $(MODBUS_INC) $(RANGE_BEGIN) $(MODBUS_SRCS) $(RANGE_END) -o $@
+	$(call write_coderange,$(ARM_NM),$@)
 	@echo "[Tier B / ARM] Built $@"
 
 arm_uart: $(UART_ARM)
-$(UART_ARM): $(UART_SRCS) $(UART_HDRS) | $(BUILD_ARM)
-	$(ARM_CC) $(CROSS_CFLAGS) $(UART_INC) $(UART_SRCS) -o $@
+$(UART_ARM): $(UART_SRCS) $(UART_HDRS) $(RANGE_BEGIN) $(RANGE_END) | $(BUILD_ARM)
+	$(ARM_CC) $(CROSS_CFLAGS) $(UART_INC) $(RANGE_BEGIN) $(UART_SRCS) $(RANGE_END) -o $@
+	$(call write_coderange,$(ARM_NM),$@)
 	@echo "[Tier B / ARM] Built $@"
 
 arm_cmux: $(CMUX_ARM)
-$(CMUX_ARM): $(CMUX_SRCS) $(CMUX_HDRS) | $(BUILD_ARM)
-	$(ARM_CC) $(CROSS_CFLAGS) $(CMUX_FLAGS) $(CMUX_INC) $(CMUX_SRCS) -o $@
+$(CMUX_ARM): $(CMUX_SRCS) $(CMUX_HDRS) $(RANGE_BEGIN) $(RANGE_END) | $(BUILD_ARM)
+	$(ARM_CC) $(CROSS_CFLAGS) $(CMUX_FLAGS) $(CMUX_INC) $(RANGE_BEGIN) $(CMUX_SRCS) $(RANGE_END) -o $@
+	$(call write_coderange,$(ARM_NM),$@)
 	@echo "[Tier B / ARM] Built $@"
 
 riscv: riscv_modbus riscv_uart riscv_cmux
 
 riscv_modbus: $(MODBUS_RISCV)
-$(MODBUS_RISCV): $(MODBUS_SRCS) $(MODBUS_HDRS) | $(BUILD_RISCV)
-	$(RISCV_CC) $(CROSS_CFLAGS) $(MODBUS_INC) $(MODBUS_SRCS) -o $@
+$(MODBUS_RISCV): $(MODBUS_SRCS) $(MODBUS_HDRS) $(RANGE_BEGIN) $(RANGE_END) | $(BUILD_RISCV)
+	$(RISCV_CC) $(CROSS_CFLAGS) $(MODBUS_INC) $(RANGE_BEGIN) $(MODBUS_SRCS) $(RANGE_END) -o $@
+	$(call write_coderange,$(RISCV_NM),$@)
 	@echo "[Tier B / RISC-V] Built $@"
 
 riscv_uart: $(UART_RISCV)
-$(UART_RISCV): $(UART_SRCS) $(UART_HDRS) | $(BUILD_RISCV)
-	$(RISCV_CC) $(CROSS_CFLAGS) $(UART_INC) $(UART_SRCS) -o $@
+$(UART_RISCV): $(UART_SRCS) $(UART_HDRS) $(RANGE_BEGIN) $(RANGE_END) | $(BUILD_RISCV)
+	$(RISCV_CC) $(CROSS_CFLAGS) $(UART_INC) $(RANGE_BEGIN) $(UART_SRCS) $(RANGE_END) -o $@
+	$(call write_coderange,$(RISCV_NM),$@)
 	@echo "[Tier B / RISC-V] Built $@"
 
 # -----------------------------------------------------------------------------
@@ -163,8 +179,9 @@ $(UART_RISCV): $(UART_SRCS) $(UART_HDRS) | $(BUILD_RISCV)
 # -----------------------------------------------------------------------------
 
 riscv_cmux: $(CMUX_RISCV)
-$(CMUX_RISCV): $(CMUX_SRCS) $(CMUX_HDRS) | $(BUILD_RISCV)
-	$(RISCV_CC) $(CROSS_CFLAGS) $(CMUX_FLAGS) $(CMUX_INC) $(CMUX_SRCS) -o $@
+$(CMUX_RISCV): $(CMUX_SRCS) $(CMUX_HDRS) $(RANGE_BEGIN) $(RANGE_END) | $(BUILD_RISCV)
+	$(RISCV_CC) $(CROSS_CFLAGS) $(CMUX_FLAGS) $(CMUX_INC) $(RANGE_BEGIN) $(CMUX_SRCS) $(RANGE_END) -o $@
+	$(call write_coderange,$(RISCV_NM),$@)
 	@echo "[Tier B / RISC-V] Built $@"
 
 .PHONY: all

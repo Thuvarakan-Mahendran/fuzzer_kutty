@@ -19,6 +19,7 @@ Not responsible for
 from __future__ import annotations
 
 import math
+import os
 import struct
 from collections import deque
 from typing import Dict, Optional
@@ -39,6 +40,9 @@ LAST_OP_SLICE  = slice(164, 182)    # 18-D last-op one-hot
 TELEM_SLICE    = slice(182, 198)    # 16-D campaign telemetry
 
 NUM_OPERATOR_SLOTS = 18
+
+# Normalised state values are clipped to +-OBS_CLIP (0 disables clipping)
+OBS_CLIP = float(os.environ.get("PPO_OBS_CLIP", "5.0"))
 NUM_COVERAGE_BINS  = 128
 NUM_TELEM_DIMS     = 16
 STATE_DIM          = 198
@@ -192,8 +196,17 @@ class RunningNormalizer:
         return np.sqrt(self._M2 / (self._n - 1) + self._eps).astype(np.float32)
 
     def normalize(self, x: np.ndarray) -> np.ndarray:
-        """Return (x - mean) / std without modifying stored stats."""
-        return ((x.astype(np.float32) - self.mean) / (self.std + self._eps))
+        """Return (x - mean) / std, clipped to +-OBS_CLIP, without modifying stats.
+
+        A feature that is almost constant has a tiny std, so a rare event in it
+        (a first crash, a seed switch) produced inputs of several hundred and
+        saturated the Tanh layers. Clipping is the standard remedy (as in
+        Stable-Baselines' VecNormalize); PPO_OBS_CLIP=0 disables it.
+        """
+        z = (x.astype(np.float32) - self.mean) / (self.std + self._eps)
+        if OBS_CLIP > 0:
+            z = np.clip(z, -OBS_CLIP, OBS_CLIP)
+        return z
 
     def state_dict(self) -> Dict:
         return {

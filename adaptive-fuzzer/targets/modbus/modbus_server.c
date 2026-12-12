@@ -329,9 +329,11 @@ static bool mbs_fc05_coil_write(struct modbus_context *ctx)
     coil_addr = sys_get_be16(&ctx->rx_adu.data[0]);
     coil_val  = sys_get_be16(&ctx->rx_adu.data[2]);
 
-    /* Table III: AssertionViolation SIGABRT(6) on malformed memory access */
+#if PLANTED_FAULTS
+    /* Planted (not in Zephyr): Table III AssertionViolation SIGABRT(6) */
     __ASSERT(coil_addr < 1000U,
              "ModbusStack: Memory address out of bounds in FC05: 0x%04x", coil_addr);
+#endif
 
     if (coil_val == MODBUS_COIL_ON_CODE) {
         coil_state = true;
@@ -380,9 +382,11 @@ static bool mbs_fc06_hreg_write(struct modbus_context *ctx)
     reg_addr = sys_get_be16(&ctx->rx_adu.data[0]);
     reg_val  = sys_get_be16(&ctx->rx_adu.data[2]);
 
-    /* Table III: AssertionViolation SIGABRT(6) on malformed memory access */
+#if PLANTED_FAULTS
+    /* Planted (not in Zephyr): Table III AssertionViolation SIGABRT(6) */
     __ASSERT(reg_addr < 1000U,
              "ModbusStack: Memory address out of bounds in FC06: 0x%04x", reg_addr);
+#endif
 
     err = ctx->mbs_user_cb->holding_reg_wr(reg_addr, reg_val);
     if (err != 0) {
@@ -482,9 +486,11 @@ static bool mbs_fc15_coils_write(struct modbus_context *ctx)
     coil_qty  = sys_get_be16(&ctx->rx_adu.data[2]);
     num_bytes = ctx->rx_adu.data[4];
 
-    /* Table III: AssertionViolation SIGABRT(6) on malformed memory access */
+#if PLANTED_FAULTS
+    /* Planted (not in Zephyr): Table III AssertionViolation SIGABRT(6) */
     __ASSERT(coil_addr < 1000U,
              "ModbusStack: Memory address out of bounds in FC15: 0x%04x", coil_addr);
+#endif
 
     if (coil_qty == 0U || coil_qty > coils_limit) {
         LOG_ERR("Number of coils limit exceeded: %u", coil_qty);
@@ -553,9 +559,11 @@ static bool mbs_fc16_hregs_write(struct modbus_context *ctx)
     reg_qty   = sys_get_be16(&ctx->rx_adu.data[2]);
     num_bytes = ctx->rx_adu.data[4];
 
-    /* Table III: AssertionViolation SIGABRT(6) on malformed memory access */
+#if PLANTED_FAULTS
+    /* Planted (not in Zephyr): Table III AssertionViolation SIGABRT(6) */
     __ASSERT(reg_addr < 1000U,
              "ModbusStack: Memory address out of bounds in FC16: 0x%04x", reg_addr);
+#endif
 
     if (reg_qty == 0U || reg_qty > regs_limit) {
         LOG_ERR("Number of registers limit exceeded: %u", reg_qty);

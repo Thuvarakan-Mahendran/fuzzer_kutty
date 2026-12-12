@@ -29,13 +29,19 @@
 #   --no-eval                          Skip post-campaign evaluate_campaign.py
 #   --arch ARCH                        native|arm|riscv (default: native). arm/riscv run the static
 #                                      cross binary under AFL++ QEMU mode (-Q) and are only valid for
-#                                      modbus/uart/cmux. Coverage scope is all code (incl. libc).
+#                                      modbus/uart/cmux. Coverage scope: see --coverage-scope.
 #   --no-triage                        Skip post-campaign GDB crash triage (arm/riscv only)
 #   --exec-budget N                    Stop after ~N target executions (afl-fuzz -E); --duration
 #                                      remains a safety cap
 #   --corpus DIR                       Override the target's default seed corpus
 #   --reward-shaping none|dense        Dense partial-progress reward (meta-learning extension;
 #                                      default none = base-paper reward)
+#   --reward-cov log|linear            Coverage term of the reward: log2(1+new edges) (default)
+#                                      or the base paper's linear count
+#   --coverage-scope target|all        arm/riscv only. target (default): AFL++ instruments only
+#                                      the target code bracketed in <binary>.coderange (as
+#                                      native compiler instrumentation does); all: every executed
+#                                      edge incl. the statically linked libc (Experiment 1/2)
 #
 # Environment:
 #   PPO_LOAD_CHECKPOINT                Checkpoint for the PPO daemon (--load-checkpoint)
@@ -63,6 +69,8 @@ ARCH="native"
 RUN_TRIAGE=1
 EXEC_BUDGET=""
 REWARD_SHAPING="none"
+REWARD_COV="log"
+COVERAGE_SCOPE_REQ="target"
 CORPUS_OVERRIDE=""
 
 POSITIONAL=()
@@ -122,6 +130,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --reward-shaping)
             REWARD_SHAPING="${2:?Missing value for --reward-shaping}"
+            shift 2
+            ;;
+        --reward-cov)
+            REWARD_COV="${2:?Missing value for --reward-cov}"
+            shift 2
+            ;;
+        --coverage-scope)
+            COVERAGE_SCOPE_REQ="${2:?Missing value for --coverage-scope}"
             shift 2
             ;;
         --corpus)
@@ -303,9 +319,29 @@ if [[ "$ARCH" != "native" ]]; then
     QEMU_DIR="${PROJECT_DIR}/build/qemu_${ARCH}_bin"
     QEMU_FLAG="-Q"
     EMULATION="qemu-user"
-    # QEMU counts every edge executed in the binary (incl. statically linked libc);
-    # total_edges in fuzzer_stats is only the 65536-slot map size, not a code total.
-    COVERAGE_SCOPE="all_code_incl_libc"
+    # By default QEMU counts every edge executed in the binary (incl. the statically
+    # linked libc); total_edges in fuzzer_stats is only the 65536-slot map size.
+    # With --coverage-scope target (default) only the target's own code is
+    # instrumented, using the address range written by the Makefile.
+    case "$COVERAGE_SCOPE_REQ" in
+        target)
+            if [[ ! -f "${BINARY}.coderange" ]]; then
+                echo "[ERROR] ${BINARY}.coderange missing: rebuild with 'make ${ARCH}' or use --coverage-scope all" >&2
+                exit 1
+            fi
+            read -r CODE_START CODE_END < "${BINARY}.coderange"
+            export AFL_CODE_START="$CODE_START" AFL_CODE_END="$CODE_END"
+            COVERAGE_SCOPE="target_code_only:${CODE_START}-${CODE_END}"
+            ;;
+        all)
+            unset AFL_CODE_START AFL_CODE_END || true
+            COVERAGE_SCOPE="all_code_incl_libc"
+            ;;
+        *)
+            echo "[ERROR] Invalid --coverage-scope '$COVERAGE_SCOPE_REQ' (expected: target, all)" >&2
+            exit 1
+            ;;
+    esac
     if [[ ! -x "${QEMU_DIR}/afl-qemu-trace" ]]; then
         echo "[ERROR] QEMU tracer missing: ${QEMU_DIR}/afl-qemu-trace" >&2
         exit 1
@@ -447,6 +483,10 @@ export MUTATOR_MAX_SIZE_BYTES="$MAX_SIZE_BYTES"
 export FUZZ_TARGET_NAME="$TARGET"
 export FUZZ_REWARD_MODE="$REWARD_MODE"
 export FUZZ_REWARD_SHAPING="$REWARD_SHAPING"
+case "$REWARD_COV" in
+    log|linear) export FUZZ_REWARD_COV="$REWARD_COV" ;;
+    *) echo "[ERROR] Invalid --reward-cov '$REWARD_COV' (expected: log, linear)" >&2; exit 1 ;;
+esac
 export ASAN_OPTIONS="abort_on_error=1:symbolize=0:detect_leaks=0"
 if [[ ! -t 1 ]]; then
     export AFL_NO_UI=1
@@ -548,12 +588,13 @@ fi
     "$DURATION" "$AFL_FUZZ_BIN" "$BINARY" "$CORPUS" "$MAX_SIZE_BYTES" \
     "$DEV_ALLOW_HOST_BYPASSES" "$HOST_CHECK_JSON" "$VALIDATED_BUGS_PATH" \
     "$ARCH" "$EMULATION" "$COVERAGE_SCOPE" "$REWARD_SHAPING" "${EXEC_BUDGET:-0}" \
-    "${PPO_LOAD_CHECKPOINT:-}" "${PPO_EXTRA_DAEMON_ARGS:-}"
+    "${PPO_LOAD_CHECKPOINT:-}" "${PPO_EXTRA_DAEMON_ARGS:-}" "$REWARD_COV" \
+    "${DL_MIN_GRAD_STEPS:-200}" "${PPO_OBS_CLIP:-5.0}"
 import json, sys, time
 (
     path, run_id, target, mode, rmode, san, dur, afl_bin, tgt_bin, corpus,
     max_sz, dev_bypass, host_json, val_bugs, arch, emulation, cov_scope,
-    shaping, exec_budget, ppo_ckpt, ppo_extra
+    shaping, exec_budget, ppo_ckpt, ppo_extra, reward_cov, dl_min_steps, obs_clip
 ) = sys.argv[1:]
 manifest = {
     "run_id": run_id,
@@ -566,6 +607,9 @@ manifest = {
     "emulation": emulation,
     "coverage_scope": cov_scope,
     "reward_shaping": shaping,
+    "reward_cov": reward_cov,
+    "dl_min_grad_steps_for_energy": int(dl_min_steps),
+    "ppo_obs_clip": float(obs_clip),
     "exec_budget": int(exec_budget) or None,
     "ppo_load_checkpoint": ppo_ckpt or None,
     "ppo_extra_daemon_args": ppo_extra or None,

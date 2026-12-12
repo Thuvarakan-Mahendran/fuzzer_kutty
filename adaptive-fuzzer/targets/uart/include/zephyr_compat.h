@@ -55,12 +55,25 @@
 #define LOG_MODULE_REGISTER(name, level)   /* no-op */
 #define LOG_MODULE_DECLARE(name, level)    /* no-op */
 
+/* Logging is compiled out unless ZEPHYR_LOG_VERBOSE=1 (see the Modbus shim) */
+#if defined(ZEPHYR_LOG_VERBOSE) && ZEPHYR_LOG_VERBOSE
 #define LOG_ERR(fmt, ...) \
     do { fprintf(stderr, "[LOG_ERR] " fmt "\n", ##__VA_ARGS__); } while (0)
 #define LOG_WRN(fmt, ...) \
     do { fprintf(stderr, "[LOG_WRN] " fmt "\n", ##__VA_ARGS__); } while (0)
 #define LOG_INF(fmt, ...) \
     do { printf("[LOG_INF] " fmt "\n", ##__VA_ARGS__); } while (0)
+#else
+#define LOG_ERR(fmt, ...) do { if (0) fprintf(stderr, fmt, ##__VA_ARGS__); } while (0)
+#define LOG_WRN(fmt, ...) do { if (0) fprintf(stderr, fmt, ##__VA_ARGS__); } while (0)
+#define LOG_INF(fmt, ...) do { if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+#endif
+
+/* PLANTED_FAULTS=1 restores the deliberate NULL-write traps that reproduce the
+ * Table III crash signals of the base paper (see the Modbus shim); off by default */
+#ifndef PLANTED_FAULTS
+#define PLANTED_FAULTS 0
+#endif
 #define LOG_DBG(fmt, ...) \
     do { } while (0)
 

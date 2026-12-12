@@ -83,6 +83,14 @@ def coverage_curve(run_dir: str) -> Optional[Dict[str, Any]]:
         if arch != "native":
             env["AFL_PATH"] = os.path.join(PROJECT_DIR, "build", f"qemu_{arch}_bin")
             cmd.insert(1, "-Q")
+            # Replay with the campaign's coverage scope ("target_code_only:<start>-<end>"
+            # restricts QEMU to the target code; older manifests counted all code)
+            scope = str(man.get("coverage_scope", ""))
+            env.pop("AFL_CODE_START", None)
+            env.pop("AFL_CODE_END", None)
+            if scope.startswith("target_code_only:"):
+                start, end = scope.split(":", 1)[1].split("-")
+                env["AFL_CODE_START"], env["AFL_CODE_END"] = start, end
         cmd += ["--", binary, "@@"]
         subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        timeout=3600, check=False)
