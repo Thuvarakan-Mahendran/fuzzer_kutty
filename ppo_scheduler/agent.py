@@ -172,6 +172,15 @@ class PPOAgent:
         self._mon_prob_sum = torch.zeros(config.ACTION_DIM, dtype=torch.float64, device=self._device)
         self._mon_ent_sum  = torch.zeros(1, dtype=torch.float64, device=self._device)
         self._mon_count: int = 0
+        # numpy fast path (FAST_INFERENCE): weights cached until a parameter changes
+        self._np_key: Optional[tuple] = None
+        self._np_actor: Optional[list] = None
+        self._np_critic: Optional[list] = None
+        self._mon_prob_np = np.zeros(config.ACTION_DIM, dtype=np.float64)
+        self._mon_ent_np = 0.0
+        self._np_rng = np.random.default_rng(int(torch.initial_seed()) % (2 ** 63))
+        # adaptive entropy coefficient (TARGET_ENTROPY)
+        self._log_ent_coef = math.log(max(config.ENTROPY_COEF, config.ENTROPY_COEF_MIN))
 
     @property
     def policy_version(self) -> int:
@@ -219,6 +228,9 @@ class PPOAgent:
         Returns:
             (action: int, log_prob: float, value: float)
         """
+        if getattr(self._config, "FAST_INFERENCE", False) and not deterministic:
+            return self._select_action_np(state, already_normalized, record_stats)
+
         if already_normalized:
             norm_np = np.asarray(state, dtype=np.float32).copy()
             processed = torch.from_numpy(norm_np)
@@ -253,6 +265,64 @@ class PPOAgent:
         self.critic.train()
         return action, log_prob, value
 
+    # ------------------------------------------------------------------
+    # numpy inference fast path
+    # ------------------------------------------------------------------
+
+    def _np_weights(self):
+        mods = (id(self.actor), id(self.critic))
+        if getattr(self, "_np_mods", None) != mods:      # load() swaps in new modules
+            self._np_params = list(self.actor.parameters()) + list(self.critic.parameters())
+            self._np_mods = mods
+        key = (mods, tuple((p.data_ptr(), p._version) for p in self._np_params))
+        if key != self._np_key:
+            def layers(net):
+                return [(m.weight.detach().cpu().numpy().astype(np.float32).T.copy(),
+                         m.bias.detach().cpu().numpy().astype(np.float32).copy())
+                        for m in net.net if isinstance(m, nn.Linear)]
+            self._np_actor, self._np_critic, self._np_key = layers(self.actor), layers(self.critic), key
+        return self._np_actor, self._np_critic
+
+    @staticmethod
+    def _mlp_np(x, layers):
+        for i, (w, b) in enumerate(layers):
+            x = x @ w + b
+            if i < len(layers) - 1:
+                x = np.tanh(x)
+        return x
+
+    def policy_np(self, norm_state: np.ndarray):
+        """(probabilities, log-probabilities, value) for one normalized state."""
+        actor_l, critic_l = self._np_weights()
+        x = np.asarray(norm_state, dtype=np.float32)
+        bound = self.actor.LOGIT_BOUND
+        logits = (bound * np.tanh(self._mlp_np(x, actor_l) / bound)).astype(np.float64)
+        logits -= logits.max()
+        logp = logits - math.log(np.exp(logits).sum())
+        value = float(self._mlp_np(x, critic_l)[0])
+        return np.exp(logp), logp, value
+
+    def _select_action_np(self, state, already_normalized, record_stats):
+        if already_normalized:
+            norm_np = np.asarray(state, dtype=np.float32).copy()
+        else:
+            norm_np = self._preprocessor.normalize(state, record_stats=record_stats).astype(np.float32)
+        self.last_normalized_state = norm_np
+        probs, logp, value = self.policy_np(norm_np)
+        action = int(np.searchsorted(np.cumsum(probs), self._np_rng.random() * probs.sum(), side="right"))
+        action = min(action, len(probs) - 1)
+        self._mon_prob_np += probs
+        self._mon_ent_np += float(-(probs * logp).sum())
+        self._mon_count += 1
+        return action, float(logp[action]), value
+
+    @property
+    def entropy_coef(self) -> float:
+        """Entropy coefficient in use (adaptive when TARGET_ENTROPY is set)."""
+        if getattr(self._config, "TARGET_ENTROPY", None) is None:
+            return self._config.ENTROPY_COEF
+        return math.exp(self._log_ent_coef)
+
     def pop_collection_monitoring(self) -> Dict[str, Any]:
         """Transfer accumulated collection probabilities/entropy to CPU and reset (PPO-9 Step 4)."""
         count = self._mon_count
@@ -264,10 +334,14 @@ class PPOAgent:
             }
 
         with torch.no_grad():
-            mean_probs = (self._mon_prob_sum / float(count)).detach().cpu().tolist()
-            mean_ent   = float((self._mon_ent_sum / float(count)).item())
+            prob_sum = self._mon_prob_sum.detach().cpu().numpy() + self._mon_prob_np
+            ent_sum = float(self._mon_ent_sum.item()) + self._mon_ent_np
+            mean_probs = (prob_sum / float(count)).tolist()
+            mean_ent   = ent_sum / float(count)
             self._mon_prob_sum.zero_()
             self._mon_ent_sum.zero_()
+            self._mon_prob_np[:] = 0.0
+            self._mon_ent_np = 0.0
             self._mon_count = 0
 
         return {
@@ -375,6 +449,7 @@ class PPOAgent:
         actor_opt_backup = copy.deepcopy(self._actor_opt.state_dict())
         critic_opt_backup = copy.deepcopy(self._critic_opt.state_dict())
         saved_global_epoch = self._global_epoch
+        saved_log_ent_coef = self._log_ent_coef
 
         try:
             (all_states_t, all_actions_t, all_log_probs_t,
@@ -446,7 +521,7 @@ class PPOAgent:
                     p_loss = ppo_policy_loss(new_lp_b, old_lp_b, adv_b, cfg.CLIP_EPSILON)
                     v_loss = value_loss(values_b, ret_b)
                     total  = combined_loss(
-                        p_loss, v_loss, ent_b, cfg.VALUE_COEF, cfg.ENTROPY_COEF
+                        p_loss, v_loss, ent_b, cfg.VALUE_COEF, self.entropy_coef
                     )
 
                     if not torch.isfinite(total):
@@ -470,6 +545,12 @@ class PPOAgent:
                         )
                     if not actor_skipped:
                         self._actor_opt.step()
+                        target_h = getattr(cfg, "TARGET_ENTROPY", None)
+                        if target_h is not None:
+                            # entropy below target -> raise the coefficient, above -> lower it
+                            self._log_ent_coef = min(max(
+                                self._log_ent_coef + cfg.ENTROPY_COEF_LR * (target_h - float(ent_b.item())),
+                                math.log(cfg.ENTROPY_COEF_MIN)), math.log(cfg.ENTROPY_COEF_MAX))
                     self._critic_opt.step()
 
                     p_val = float(p_loss.item())
@@ -529,6 +610,7 @@ class PPOAgent:
             self._actor_opt.load_state_dict(actor_opt_backup)
             self._critic_opt.load_state_dict(critic_opt_backup)
             self._global_epoch = saved_global_epoch
+            self._log_ent_coef = saved_log_ent_coef
             if was_prep_training:
                 self._preprocessor.train_mode()
             else:
@@ -561,6 +643,7 @@ class PPOAgent:
             "early_stopped":      early_stopped,
             "stop_reason":        stop_reason,
             "actor_skipped":      actor_skipped,
+            "entropy_coef":       self.entropy_coef,
             "epoch_kls":          epoch_kls,
             "epoch_history":      epoch_history,
         }

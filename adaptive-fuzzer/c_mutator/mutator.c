@@ -376,6 +376,49 @@ static float update_dl_energy_scale(mutator_state_t *state, float q_val)
     return state->last_energy_scale;
 }
 
+struct seed_op_stats {
+    uint32_t len;
+    uint32_t plays[TOTAL_OPERATORS];
+    uint32_t wins[TOTAL_OPERATORS];   /* reward > 0                 */
+    uint32_t cov[TOTAL_OPERATORS];    /* new global coverage        */
+};
+
+static struct seed_op_stats *seed_ops_at(mutator_state_t *state, uint32_t entry)
+{
+    if (entry >= state->seed_ops_cap) {
+        size_t cap = state->seed_ops_cap ? state->seed_ops_cap : 256;
+        while (cap <= entry)
+            cap *= 2;
+        struct seed_op_stats *grown =
+            (struct seed_op_stats *)realloc(state->seed_ops, cap * sizeof(*grown));
+        if (!grown)
+            return NULL;
+        memset(grown + state->seed_ops_cap, 0, (cap - state->seed_ops_cap) * sizeof(*grown));
+        state->seed_ops     = grown;
+        state->seed_ops_cap = cap;
+    }
+    return &state->seed_ops[entry];
+}
+
+static void seed_ops_dump(mutator_state_t *state)
+{
+    if (!state->seed_ops_path[0] || !state->seed_ops)
+        return;
+    FILE *fp = fopen(state->seed_ops_path, "w");
+    if (!fp) {
+        fprintf(stderr, "[mutator] cannot write %s\n", state->seed_ops_path);
+        return;
+    }
+    fprintf(fp, "seed,len,op,plays,wins,cov\n");
+    for (size_t e = 0; e < state->seed_ops_cap; e++)
+        for (int op = 0; op < TOTAL_OPERATORS; op++)
+            if (state->seed_ops[e].plays[op])
+                fprintf(fp, "%zu,%u,%d,%u,%u,%u\n", e, state->seed_ops[e].len, op,
+                        state->seed_ops[e].plays[op], state->seed_ops[e].wins[op],
+                        state->seed_ops[e].cov[op]);
+    fclose(fp);
+}
+
 /* Mark a queue entry as fuzzed; returns 1 if this is its first visit. */
 static uint8_t mark_seed_visited(mutator_state_t *state, uint32_t entry)
 {
@@ -462,6 +505,19 @@ static uint16_t select_next_action(mutator_state_t *state)
     /* Attribute completed execution feedback to preceding operator */
     if (state->has_pending_action) {
         agg_update_history(&state->agg, state->last_action);
+        if (state->seed_ops_path[0] && state->last_action < TOTAL_OPERATORS) {
+            struct seed_op_stats *so = seed_ops_at(state, state->agg.last_fuzzed_entry);
+            if (so) {
+                so->plays[state->last_action]++;
+                so->wins[state->last_action] += (r_deferred > 0.0f) ? 1u : 0u;
+                so->cov[state->last_action]  += (state->agg.last_delta_cov > 0u) ? 1u : 0u;
+            }
+        }
+    }
+    if (state->seed_ops_path[0] && state->afl) {
+        struct seed_op_stats *so = seed_ops_at(state, snap.current_entry);
+        if (so)
+            so->len = snap.cur_seed_len;
     }
 
     /* Send non-zero yield / fault reward feedback to DL daemon if connected
@@ -568,6 +624,12 @@ mutator_state_t *afl_custom_init(afl_state_t *afl, unsigned int seed)
     }
 
     /* Coverage term: log2(1 + d_cov) by default, original linear d_cov on request */
+    const char *sol_env = getenv("FUZZ_OP_SEED_LOG");
+    if (sol_env && *sol_env) {
+        snprintf(state->seed_ops_path, sizeof(state->seed_ops_path), "%s", sol_env);
+        fprintf(stderr, "[mutator] per-seed operator log: %s\n", state->seed_ops_path);
+    }
+
     const char *cov_env = getenv("FUZZ_REWARD_COV");
     if (cov_env && strcmp(cov_env, "linear") == 0) {
         agg_set_cov_term(&state->agg, AGG_COV_LINEAR);
@@ -892,6 +954,8 @@ void afl_custom_deinit(mutator_state_t *data)
         data->lava_shm_fd = -1;
     }
 
+    seed_ops_dump(data);
+    free(data->seed_ops);
     free(data->valid_bug_bits);
     free(data->seen_bug_bits);
     free(data->visited_seeds);

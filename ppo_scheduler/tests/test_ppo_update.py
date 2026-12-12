@@ -369,3 +369,41 @@ def test_zero_state_ablation():
     agent = PPOAgent(cfg)
     out = agent.normalize_state(make_valid_state(3), record_stats=False)
     assert np.all(out == 0.0)
+
+
+def test_fast_inference_matches_torch_distribution():
+    cfg = PPOConfig(ACTION_DIM=18, DEVICE="cpu", FAST_INFERENCE=True)
+    agent = PPOAgent(cfg)
+    s = agent.normalize_state(make_valid_state(1), record_stats=False)
+    with torch.no_grad():
+        t = torch.from_numpy(s).unsqueeze(0)
+        p_t = agent.actor.get_distribution(t).probs.squeeze(0).numpy()
+        v_t = float(agent.critic(t).item())
+    p_n, logp_n, v_n = agent.policy_np(s)
+    assert np.allclose(p_n, p_t, atol=1e-5) and abs(v_n - v_t) < 1e-4
+    a, lp, v = agent.select_action(s, already_normalized=True)
+    assert 0 <= a < 18 and abs(lp - logp_n[a]) < 1e-9
+    # weights refresh after an optimizer step
+    buf = RolloutBuffer(cfg, device="cpu", states_normalized=True)
+    cfg2 = cfg
+    _fill(buf, cfg2, agent, lambda i: float(i % 5 == 0))
+    agent.update(buf)
+    with torch.no_grad():
+        p_t2 = agent.actor.get_distribution(t).probs.squeeze(0).numpy()
+    assert np.allclose(agent.policy_np(s)[0], p_t2, atol=1e-5)
+    assert not np.allclose(p_t2, p_t, atol=1e-7)
+    mon = agent.pop_collection_monitoring()
+    assert mon["decision_count"] > 0 and abs(sum(mon["mean_probs"]) - 1.0) < 1e-6
+
+
+def test_target_entropy_raises_coefficient_when_policy_collapses():
+    cfg = PPOConfig(ACTION_DIM=4, ROLLOUT_LENGTH=32, PPO_EPOCHS=2, MINIBATCH_SIZE=8, TARGET_KL=0.5,
+                    DEVICE="cpu", ENTROPY_COEF=0.001, TARGET_ENTROPY=1.5)
+    agent = PPOAgent(cfg)
+    with torch.no_grad():                       # force a near-deterministic policy
+        agent.actor.net[-1].bias.copy_(torch.tensor([20.0, 0.0, 0.0, 0.0]))
+    buf = RolloutBuffer(cfg, device="cpu", states_normalized=True)
+    _fill(buf, cfg, agent, lambda i: float(i % 3 == 0))
+    m = agent.update(buf)
+    assert m["entropy_coef"] > 0.001
+    assert PPOAgent(PPOConfig(ACTION_DIM=4, DEVICE="cpu", ENTROPY_COEF=0.01)).entropy_coef == 0.01

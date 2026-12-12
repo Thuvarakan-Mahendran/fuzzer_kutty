@@ -68,6 +68,11 @@ typedef struct {
     uint64_t       execs_at_last_mutant;
     uint8_t       *visited_seeds;
     size_t         visited_cap;
+    /* Optional per-seed operator statistics (FUZZ_OP_SEED_LOG=<csv path>): does
+     * the best operator differ between seeds of one target? */
+    struct seed_op_stats *seed_ops;
+    size_t         seed_ops_cap;
+    char           seed_ops_path[512];
     float          last_energy_scale;  /* Active DL energy multiplier in [0.2, 4.0]        */
 
     /* ENV-3: Shared-memory LAVA bug-event channel, oracle & deduplication */

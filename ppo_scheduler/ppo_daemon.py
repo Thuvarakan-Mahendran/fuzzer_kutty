@@ -585,6 +585,13 @@ def handle_client(
                     req["coverage_vec"], req["history_vec"], config.ACTION_DIM
                 )
 
+                # Normalize once: s_{t+1} of the pending transition and the state the next
+                # operator is chosen from are the same vector under the same frozen normalizer
+                # (re-done below only if an update commits a new normalizer snapshot).
+                record = enable_training and not (episode is not None and episode.phase != "adapt")
+                norm_state = agent.normalize_state(raw_state, record_stats=record)
+                norm_version = agent.normalizer_version
+
                 # 2. Credit preceding action & finalize rollout transition BEFORE next action
                 if last_action is not None:
                     monitor.record_confirmed_execution(
@@ -598,9 +605,7 @@ def handle_client(
                     collecting = not (episode is not None and episode.phase == "frozen")
                     if (enable_training and collecting and buffer is not None
                             and last_norm_state is not None):
-                        # Normalize s_{t+1} under the SAME frozen collection normalizer (record_stats=False
-                        # avoids double-counting raw_state when it is normalized for action selection below)
-                        next_norm_state = agent.normalize_state(raw_state, record_stats=False)
+                        next_norm_state = norm_state
                         buffer.add(
                             state=last_norm_state,
                             action=last_action,
@@ -645,6 +650,7 @@ def handle_client(
                                 run_stats["ppo_updates"] += 1
                                 run_stats["train_ms"] += upd_ms
                                 run_stats["last_entropy"] = float(metrics["entropy"])
+                                run_stats["last_entropy_coef"] = float(metrics.get("entropy_coef", config.ENTROPY_COEF))
                                 if abs(float(metrics["policy_loss"])) > 0.0:
                                     run_stats["updates_with_signal"] += 1
                             if episode is not None:
@@ -675,9 +681,9 @@ def handle_client(
                             if ckpt_manager is not None:
                                 ckpt_manager.maybe_save_periodic(agent)
 
-                # 4. Normalize current state under active normalizer & select next operator
-                record = enable_training and not (episode is not None and episode.phase != "adapt")
-                norm_state = agent.normalize_state(raw_state, record_stats=record)
+                # 4. Select next operator under the active normalizer
+                if agent.normalizer_version != norm_version:
+                    norm_state = agent.normalize_state(raw_state, record_stats=False)
                 action, log_prob, value = agent.select_action(
                     norm_state, deterministic=False, already_normalized=True
                 )
@@ -798,6 +804,14 @@ def main() -> None:
                         help="Clip actor and critic gradients separately")
     parser.add_argument("--skip-no-signal", action="store_true", default=None,
                         help="No actor update on rollouts with only zero rewards")
+    parser.add_argument("--target-entropy", type=float, default=None,
+                        help="Adapt the entropy coefficient to hold policy entropy near this "
+                             "value in nats (uniform over 18 operators = 2.89)")
+    parser.add_argument("--fast-inference", action="store_true", default=None,
+                        help="numpy operator selection (same distribution, much faster; v2 default)")
+    parser.add_argument("--torch-threads", type=int, default=None,
+                        help="torch.set_num_threads (v2 default 1: parallel campaigns "
+                             "otherwise oversubscribe the cores)")
     parser.add_argument("--zero-state", action="store_true",
                         help="Ablation: all-zero state (state-independent policy)")
     parser.add_argument(
@@ -852,16 +866,20 @@ def main() -> None:
 
     preset: Dict[str, Any] = dict(GAMMA=0.95, GAE_LAMBDA=0.95, ROLLOUT_LENGTH=128, PPO_EPOCHS=10,
                                   MINIBATCH_SIZE=32, ENTROPY_COEF=0.01, SEPARATE_GRAD_CLIP=False,
-                                  SKIP_NO_SIGNAL_ACTOR=False)
+                                  SKIP_NO_SIGNAL_ACTOR=False, FAST_INFERENCE=False)
+    torch_threads = args.torch_threads
     if args.update_preset == "v2":
         preset.update(GAMMA=0.0, GAE_LAMBDA=0.0, ROLLOUT_LENGTH=1024, PPO_EPOCHS=4,
                       MINIBATCH_SIZE=256, ENTROPY_COEF=0.001, SEPARATE_GRAD_CLIP=True,
-                      SKIP_NO_SIGNAL_ACTOR=True)
+                      SKIP_NO_SIGNAL_ACTOR=True, FAST_INFERENCE=True)
+        if torch_threads is None:
+            torch_threads = 1
     for key, val in (("GAMMA", args.gamma), ("GAE_LAMBDA", args.gae_lambda),
                      ("ROLLOUT_LENGTH", args.rollout_length), ("PPO_EPOCHS", args.ppo_epochs),
                      ("MINIBATCH_SIZE", args.minibatch_size), ("ENTROPY_COEF", args.entropy_coef),
                      ("SEPARATE_GRAD_CLIP", args.separate_clip),
-                     ("SKIP_NO_SIGNAL_ACTOR", args.skip_no_signal)):
+                     ("SKIP_NO_SIGNAL_ACTOR", args.skip_no_signal),
+                     ("FAST_INFERENCE", args.fast_inference)):
         if val is not None:
             preset[key] = val
     cfg_kwargs: Dict[str, Any] = dict(
@@ -870,8 +888,12 @@ def main() -> None:
         CHECKPOINT_INTERVAL_SECONDS=args.checkpoint_interval,
         MASK_COVERAGE=bool(args.mask_coverage),
         ZERO_STATE=bool(args.zero_state),
+        TARGET_ENTROPY=args.target_entropy,
         **preset,
     )
+    if torch_threads:
+        import torch as _torch_t
+        _torch_t.set_num_threads(int(torch_threads))
     if args.actor_lr is not None:
         cfg_kwargs["ACTOR_LR"] = args.actor_lr
     if args.critic_lr is not None:
@@ -879,7 +901,8 @@ def main() -> None:
     config = PPOConfig(**cfg_kwargs)
     agent = PPOAgent(config)
     logger.info("Update config (preset=%s): %s", args.update_preset,
-                {k: getattr(config, k) for k in (*preset.keys(), "ZERO_STATE", "MASK_COVERAGE")})
+                {**{k: getattr(config, k) for k in (*preset.keys(), "ZERO_STATE", "MASK_COVERAGE",
+                                                   "TARGET_ENTROPY")}, "torch_threads": torch_threads})
 
     if args.init_only:
         agent.save(args.init_only, environment="live_afl")

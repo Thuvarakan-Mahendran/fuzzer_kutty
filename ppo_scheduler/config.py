@@ -108,6 +108,19 @@ class PPOConfig:
     """Do not update the actor on a rollout whose rewards are all zero. Such an
     update has zero advantages, so only the entropy bonus acts, and Adam rescales
     it to a full-size step towards the uniform policy, undoing what was learned."""
+    TARGET_ENTROPY: Optional[float] = None
+    """If set, the entropy coefficient adapts (starting from ENTROPY_COEF) to hold
+    the policy entropy near this value in nats, instead of staying fixed. The
+    reward credits one mutation's immediate result, and maximising it makes PPO
+    concentrate on one operator (splice: 56-67% of CMUX decisions), which costs
+    coverage; the Thompson-sampling bandit keeps about 2.6-2.8 nats."""
+    ENTROPY_COEF_LR: float = 0.05
+    """Step size of the log entropy coefficient per minibatch."""
+    ENTROPY_COEF_MIN: float = 1e-4
+    ENTROPY_COEF_MAX: float = 1.0
+    FAST_INFERENCE: bool = False
+    """Choose operators with a numpy copy of the actor and critic: the same
+    distribution, without PyTorch's per-call overhead (3.5 ms per decision)."""
     ZERO_STATE: bool = False
     """Ablation: feed an all-zero state, so the policy is one state-independent
     softmax over operators (a bandit trained by PPO)."""
