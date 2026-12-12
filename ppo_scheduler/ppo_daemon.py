@@ -781,9 +781,25 @@ def main() -> None:
     parser.add_argument(
         "--entropy-coef",
         type=float,
-        default=0.01,
-        help="Entropy bonus coefficient (default: 0.01; PPO-9)",
+        default=None,
+        help="Entropy bonus coefficient (default: 0.01, or the --update-preset value; PPO-9)",
     )
+    # Phase 2 update fixes. --update-preset v2 sets all of them; explicit flags override.
+    parser.add_argument("--update-preset", choices=["exp2", "v2"], default="exp2",
+                        help="exp2 = Experiment 1/2 update (default). v2 = gamma=lambda=0, "
+                             "rollout 1024, 4 epochs, minibatch 256, entropy 0.001, separate "
+                             "actor/critic clipping, no actor step on reward-free rollouts")
+    parser.add_argument("--gamma", type=float, default=None, help="Discount (exp2: 0.95)")
+    parser.add_argument("--gae-lambda", type=float, default=None, help="GAE lambda (exp2: 0.95)")
+    parser.add_argument("--rollout-length", type=int, default=None, help="Rollout size (exp2: 128)")
+    parser.add_argument("--ppo-epochs", type=int, default=None, help="Epochs per update (exp2: 10)")
+    parser.add_argument("--minibatch-size", type=int, default=None, help="Minibatch (exp2: 32)")
+    parser.add_argument("--separate-clip", action="store_true", default=None,
+                        help="Clip actor and critic gradients separately")
+    parser.add_argument("--skip-no-signal", action="store_true", default=None,
+                        help="No actor update on rollouts with only zero rewards")
+    parser.add_argument("--zero-state", action="store_true",
+                        help="Ablation: all-zero state (state-independent policy)")
     parser.add_argument(
         "--checkpoint-interval",
         type=float,
@@ -834,13 +850,27 @@ def main() -> None:
         np.random.seed(args.seed)
         _torch.manual_seed(args.seed)
 
+    preset: Dict[str, Any] = dict(GAMMA=0.95, GAE_LAMBDA=0.95, ROLLOUT_LENGTH=128, PPO_EPOCHS=10,
+                                  MINIBATCH_SIZE=32, ENTROPY_COEF=0.01, SEPARATE_GRAD_CLIP=False,
+                                  SKIP_NO_SIGNAL_ACTOR=False)
+    if args.update_preset == "v2":
+        preset.update(GAMMA=0.0, GAE_LAMBDA=0.0, ROLLOUT_LENGTH=1024, PPO_EPOCHS=4,
+                      MINIBATCH_SIZE=256, ENTROPY_COEF=0.001, SEPARATE_GRAD_CLIP=True,
+                      SKIP_NO_SIGNAL_ACTOR=True)
+    for key, val in (("GAMMA", args.gamma), ("GAE_LAMBDA", args.gae_lambda),
+                     ("ROLLOUT_LENGTH", args.rollout_length), ("PPO_EPOCHS", args.ppo_epochs),
+                     ("MINIBATCH_SIZE", args.minibatch_size), ("ENTROPY_COEF", args.entropy_coef),
+                     ("SEPARATE_GRAD_CLIP", args.separate_clip),
+                     ("SKIP_NO_SIGNAL_ACTOR", args.skip_no_signal)):
+        if val is not None:
+            preset[key] = val
     cfg_kwargs: Dict[str, Any] = dict(
         ACTION_DIM=TOTAL_OPERATORS,
         REWARD_MODE=args.reward_mode,
-        ROLLOUT_LENGTH=128,
-        ENTROPY_COEF=args.entropy_coef,
         CHECKPOINT_INTERVAL_SECONDS=args.checkpoint_interval,
         MASK_COVERAGE=bool(args.mask_coverage),
+        ZERO_STATE=bool(args.zero_state),
+        **preset,
     )
     if args.actor_lr is not None:
         cfg_kwargs["ACTOR_LR"] = args.actor_lr
@@ -848,6 +878,8 @@ def main() -> None:
         cfg_kwargs["CRITIC_LR"] = args.critic_lr
     config = PPOConfig(**cfg_kwargs)
     agent = PPOAgent(config)
+    logger.info("Update config (preset=%s): %s", args.update_preset,
+                {k: getattr(config, k) for k in (*preset.keys(), "ZERO_STATE", "MASK_COVERAGE")})
 
     if args.init_only:
         agent.save(args.init_only, environment="live_afl")

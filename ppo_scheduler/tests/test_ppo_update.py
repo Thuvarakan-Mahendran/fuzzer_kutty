@@ -293,3 +293,79 @@ def test_legacy_v1_checkpoint_migration(tmp_path):
     torch.save({"state_dim": 192, "action_dim": 14, "normalizer": {"n": 1, "dim": 64, "mean": np.zeros(64), "M2": np.zeros(64)}}, incompat_path)
     with pytest.raises(ValueError, match="Incompatible checkpoint dimensions"):
         migrate_legacy_checkpoint(incompat_path, incompat_out, environment="live_afl")
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 update fixes
+# ---------------------------------------------------------------------------
+
+def _fill(buf, cfg, agent, reward_fn):
+    state = make_valid_state(0)
+    for i in range(cfg.ROLLOUT_LENGTH):
+        a, lp, v = agent.select_action(state)
+        ns = make_valid_state(i + 1)
+        buf.add(agent.last_normalized_state, a, reward_fn(i), False, v, lp,
+                agent.normalize_state(ns, record_stats=False),
+                policy_version=agent.policy_version, normalizer_version=agent.normalizer_version)
+        state = ns
+
+
+def _params(net):
+    return [p.detach().clone() for p in net.parameters()]
+
+
+def test_skip_no_signal_freezes_actor_but_trains_critic():
+    cfg = PPOConfig(ACTION_DIM=4, ROLLOUT_LENGTH=32, PPO_EPOCHS=2, MINIBATCH_SIZE=8,
+                    TARGET_KL=0.5, DEVICE="cpu", ENTROPY_COEF=0.05, SKIP_NO_SIGNAL_ACTOR=True)
+    agent = PPOAgent(cfg)
+    buf = RolloutBuffer(cfg, device="cpu", states_normalized=True)
+    _fill(buf, cfg, agent, lambda i: 0.0)
+    a0, c0 = _params(agent.actor), _params(agent.critic)
+    m = agent.update(buf)
+    assert m["actor_skipped"] is True
+    assert all(torch.equal(x, y) for x, y in zip(a0, _params(agent.actor)))
+    assert any(not torch.equal(x, y) for x, y in zip(c0, _params(agent.critic)))
+
+
+def test_without_skip_entropy_moves_actor_on_zero_rewards():
+    """The defect the skip addresses: with zero rewards only entropy acts, yet the actor moves."""
+    cfg = PPOConfig(ACTION_DIM=4, ROLLOUT_LENGTH=32, PPO_EPOCHS=2, MINIBATCH_SIZE=8,
+                    TARGET_KL=0.5, DEVICE="cpu", ENTROPY_COEF=0.05)
+    agent = PPOAgent(cfg)
+    buf = RolloutBuffer(cfg, device="cpu", states_normalized=True)
+    _fill(buf, cfg, agent, lambda i: 0.0)
+    a0 = _params(agent.actor)
+    m = agent.update(buf)
+    assert m["actor_skipped"] is False
+    assert any(not torch.equal(x, y) for x, y in zip(a0, _params(agent.actor)))
+
+
+def test_gamma_zero_gives_one_step_advantages():
+    cfg = PPOConfig(ACTION_DIM=4, ROLLOUT_LENGTH=8, GAMMA=0.0, GAE_LAMBDA=0.0, DEVICE="cpu")
+    buf = RolloutBuffer(cfg, device="cpu", states_normalized=True)
+    rewards = [0, 0, 5, 0, 0, 0, 1, 0]
+    for i, r in enumerate(rewards):
+        buf.add(np.zeros(198, np.float32), 0, float(r), False, 0.5, -1.0,
+                np.zeros(198, np.float32), policy_version=0, normalizer_version=0)
+    buf.compute_returns_and_advantages(10.0, cfg.GAMMA, cfg.GAE_LAMBDA)
+    # returns = r exactly: no credit flows to earlier, unrelated mutations
+    assert np.allclose(buf._returns.numpy(), np.array(rewards, np.float32))
+
+
+def test_separate_clip_update_runs():
+    cfg = PPOConfig(ACTION_DIM=4, ROLLOUT_LENGTH=32, PPO_EPOCHS=2, MINIBATCH_SIZE=8,
+                    TARGET_KL=0.5, DEVICE="cpu", SEPARATE_GRAD_CLIP=True)
+    agent = PPOAgent(cfg)
+    buf = RolloutBuffer(cfg, device="cpu", states_normalized=True)
+    _fill(buf, cfg, agent, lambda i: float(i % 7 == 0) * 3.0)
+    a0 = _params(agent.actor)
+    m = agent.update(buf)
+    assert math.isfinite(m["total_loss"])
+    assert any(not torch.equal(x, y) for x, y in zip(a0, _params(agent.actor)))
+
+
+def test_zero_state_ablation():
+    cfg = PPOConfig(ACTION_DIM=4, DEVICE="cpu", ZERO_STATE=True)
+    agent = PPOAgent(cfg)
+    out = agent.normalize_state(make_valid_state(3), record_stats=False)
+    assert np.all(out == 0.0)

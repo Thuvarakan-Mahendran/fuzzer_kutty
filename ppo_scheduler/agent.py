@@ -409,6 +409,14 @@ class PPOAgent:
             self.actor.train()
             self.critic.train()
 
+            # No reward at all in this rollout: advantages are zero, so an actor step
+            # would only apply the entropy bonus. Train the critic alone instead.
+            actor_skipped = bool(
+                getattr(cfg, "SKIP_NO_SIGNAL_ACTOR", False)
+                and not any(r != 0.0 for r in buffer._rewards)
+            )
+            separate_clip = bool(getattr(cfg, "SEPARATE_GRAD_CLIP", False))
+
             for local_epoch in range(cfg.PPO_EPOCHS):
                 indices = np.random.permutation(n)
                 ep_p_sum = 0.0
@@ -446,12 +454,22 @@ class PPOAgent:
 
                     self._actor_opt.zero_grad()
                     self._critic_opt.zero_grad()
-                    total.backward()
-                    nn.utils.clip_grad_norm_(
-                        list(self.actor.parameters()) + list(self.critic.parameters()),
-                        cfg.MAX_GRAD_NORM,
-                    )
-                    self._actor_opt.step()
+                    if actor_skipped:
+                        (cfg.VALUE_COEF * v_loss).backward()
+                    else:
+                        total.backward()
+                    if separate_clip:
+                        if not actor_skipped:
+                            nn.utils.clip_grad_norm_(self.actor.parameters(), cfg.MAX_GRAD_NORM)
+                        nn.utils.clip_grad_norm_(self.critic.parameters(),
+                                                 getattr(cfg, "CRITIC_MAX_GRAD_NORM", cfg.MAX_GRAD_NORM))
+                    else:
+                        nn.utils.clip_grad_norm_(
+                            list(self.actor.parameters()) + list(self.critic.parameters()),
+                            cfg.MAX_GRAD_NORM,
+                        )
+                    if not actor_skipped:
+                        self._actor_opt.step()
                     self._critic_opt.step()
 
                     p_val = float(p_loss.item())
@@ -542,6 +560,7 @@ class PPOAgent:
             "final_kl":           final_kl,
             "early_stopped":      early_stopped,
             "stop_reason":        stop_reason,
+            "actor_skipped":      actor_skipped,
             "epoch_kls":          epoch_kls,
             "epoch_history":      epoch_history,
         }

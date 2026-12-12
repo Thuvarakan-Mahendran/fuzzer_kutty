@@ -376,6 +376,8 @@ class StatePreprocessor:
         out[self.CONTINUOUS_SLICE] = self._normalizer.normalize(continuous)
         if getattr(self._config, "MASK_COVERAGE", False):
             out[0:128] = 0.0
+        if getattr(self._config, "ZERO_STATE", False):
+            out[:] = 0.0
         return out
 
     def process(

@@ -98,6 +98,20 @@ class PPOConfig:
     ENTROPY_COEF: float = 0.01
     MAX_GRAD_NORM: float = 0.5
 
+    # ---- Update fixes (Phase 2; all off by default = Experiment 1/2 behaviour) ----
+    SEPARATE_GRAD_CLIP: bool = False
+    """Clip actor and critic gradients separately. Clipped jointly, the critic's
+    gradient (about 100x the actor's with a heavy-tailed reward) used up the whole
+    norm budget and scaled the policy gradient to almost nothing."""
+    CRITIC_MAX_GRAD_NORM: float = 1.0
+    SKIP_NO_SIGNAL_ACTOR: bool = False
+    """Do not update the actor on a rollout whose rewards are all zero. Such an
+    update has zero advantages, so only the entropy bonus acts, and Adam rescales
+    it to a full-size step towards the uniform policy, undoing what was learned."""
+    ZERO_STATE: bool = False
+    """Ablation: feed an all-zero state, so the policy is one state-independent
+    softmax over operators (a bandit trained by PPO)."""
+
     # ---- Reward weights -----------------------------------------------------
     LAMBDA_CRASH: float = 10.0
     LAMBDA_NOVELTY: float = 1.0
@@ -142,8 +156,8 @@ class PPOConfig:
                 f"REWARD_MODE must be one of {VALID_REWARD_MODES}, got {self.REWARD_MODE!r}"
             )
 
-        if not (0 < self.GAMMA <= 1.0):
-            raise ValueError(f"GAMMA must be in (0, 1], got {self.GAMMA}")
+        if not (0.0 <= self.GAMMA <= 1.0):
+            raise ValueError(f"GAMMA must be in [0, 1], got {self.GAMMA}")
         if not (0.0 <= self.GAE_LAMBDA <= 1.0):
             raise ValueError(f"GAE_LAMBDA must be in [0, 1], got {self.GAE_LAMBDA}")
         if self.CLIP_EPSILON <= 0:
