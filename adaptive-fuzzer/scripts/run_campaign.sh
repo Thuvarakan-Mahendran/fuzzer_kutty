@@ -19,7 +19,10 @@
 #   --target TARGET                    base64|md5sum|uniq|who|modbus|uart|cmux
 #   --duration SECONDS                 Campaign timeout for afl-fuzz -V (default: 43200)
 #   --out-dir PATH                     Campaign output directory
-#   --mode MODE                        adaptive|random|stock_afl (default: adaptive)
+#   --mode MODE                        adaptive|bandit|random|stock_afl (default: adaptive).
+#                                      bandit = adaptive with the PPO daemon replaced by the
+#                                      Thompson-sampling scheduler (ppo_scheduler/bandit_daemon.py);
+#                                      BANDIT_EXTRA_ARGS passes e.g. "--gamma 0.999 --prior f.json"
 #   --baseline MODE                    Alias for --mode
 #   --reward-mode MODE                 crash_only|generalized_fault (default: crash_only)
 #   --sanitizer SAN                    asan|none (default: asan; 'none' selects _noasan for modbus/uart)
@@ -172,9 +175,9 @@ if [[ ${#POSITIONAL[@]} -ge 3 ]]; then
 fi
 
 case "$MODE" in
-    adaptive|random|stock_afl) ;;
+    adaptive|bandit|random|stock_afl) ;;
     *)
-        echo "[ERROR] Invalid --mode '$MODE' (expected: adaptive, random, stock_afl)" >&2
+        echo "[ERROR] Invalid --mode '$MODE' (expected: adaptive, bandit, random, stock_afl)" >&2
         exit 2
         ;;
 esac
@@ -512,7 +515,7 @@ else
 fi
 
 # Start daemons only in adaptive mode
-if [[ "$MODE" == "adaptive" ]]; then
+if [[ "$MODE" == "adaptive" || "$MODE" == "bandit" ]]; then
     if ! "$PYTHON_BIN" -c "import numpy, torch" >/dev/null 2>&1; then
         echo "[ERROR] Python interpreter '$PYTHON_BIN' is missing required 'numpy' or 'torch' packages for adaptive mode." >&2
         exit 1
@@ -536,14 +539,28 @@ if [[ "$MODE" == "adaptive" ]]; then
         PPO_EXTRA_ARGS+=(${PPO_EXTRA_DAEMON_ARGS})
     fi
 
-    echo "[1/4] Starting PPO Mutation Scheduler daemon..."
-    "$PYTHON_BIN" "${RESEARCH_DIR}/ppo_scheduler/ppo_daemon.py" \
-        --sock "$AI_SOCK" \
-        --reward-mode "$REWARD_MODE" \
-        --save-checkpoint "${CKPT_DIR}/ppo_final.pt" \
-        --metrics-dir "${METRICS_DIR}" \
-        "${PPO_EXTRA_ARGS[@]}" \
-        > "${PROJECT_DIR}/logs/ppo_daemon_${TARGET}_${RUN_ID}.log" 2>&1 &
+    if [[ "$MODE" == "bandit" ]]; then
+        BANDIT_ARGS=()
+        if [[ -n "${BANDIT_EXTRA_ARGS:-}" ]]; then
+            # shellcheck disable=SC2206
+            BANDIT_ARGS+=(${BANDIT_EXTRA_ARGS})
+        fi
+        echo "[1/4] Starting Thompson-sampling scheduler daemon..."
+        "$PYTHON_BIN" "${RESEARCH_DIR}/ppo_scheduler/bandit_daemon.py" \
+            --sock "$AI_SOCK" \
+            --metrics-dir "${METRICS_DIR}" \
+            "${BANDIT_ARGS[@]}" \
+            > "${PROJECT_DIR}/logs/bandit_daemon_${TARGET}_${RUN_ID}.log" 2>&1 &
+    else
+        echo "[1/4] Starting PPO Mutation Scheduler daemon..."
+        "$PYTHON_BIN" "${RESEARCH_DIR}/ppo_scheduler/ppo_daemon.py" \
+            --sock "$AI_SOCK" \
+            --reward-mode "$REWARD_MODE" \
+            --save-checkpoint "${CKPT_DIR}/ppo_final.pt" \
+            --metrics-dir "${METRICS_DIR}" \
+            "${PPO_EXTRA_ARGS[@]}" \
+            > "${PROJECT_DIR}/logs/ppo_daemon_${TARGET}_${RUN_ID}.log" 2>&1 &
+    fi
     PPO_PID=$!
 
     echo "[2/4] Starting DL Seed Prioritization daemon..."
@@ -568,7 +585,7 @@ if [[ "$MODE" == "adaptive" ]]; then
         echo "[ERROR] Daemons failed to bind sockets within $(( MAX_WAIT / 2 ))s." >&2
         exit 1
     fi
-    echo "  [OK] PPO daemon connected on $AI_SOCK (PID: $PPO_PID)"
+    echo "  [OK] ${MODE/adaptive/PPO} scheduler daemon connected on $AI_SOCK (PID: $PPO_PID)"
     echo "  [OK] DL daemon connected on $DL_SOCK (PID: $DL_PID)"
 
     export AFL_CUSTOM_MUTATOR_LIBRARY="$MUTATOR_SO"
